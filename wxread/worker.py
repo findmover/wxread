@@ -202,7 +202,7 @@ def schedule_gate(store: StateStore, mode: str, *, automatic: bool = True) -> st
     schedule = (settings or {}).get("schedule") or {}
     if schedule.get("enabled") is False:
         return "自动运行已在控制台关闭"
-    if mode == "warm" and int(schedule.get("warm_hours", 6) or 0) == 0:
+    if mode == "warm" and int(schedule.get("warm_hours", 1) or 0) == 0:
         return "保活间隔设为 0（已关闭）"
     return ""
 
@@ -369,7 +369,7 @@ def cmd_read(store: StateStore, env: Mapping[str, str], transport_factory=None, 
 
 
 def cmd_warm(store: StateStore, env: Mapping[str, str], transport_factory=None, now_iso=None) -> int:
-    """只续期：每 6 小时跑一次，保持会话不过冷。"""
+    """只续期：每小时跑一次，保持会话不过冷（GitHub 计划任务会漂移，靠频率兜底）。"""
     from . import warm as warm_mod
     from .reader import RequestsTransport
 
@@ -393,20 +393,39 @@ def cmd_warm(store: StateStore, env: Mapping[str, str], transport_factory=None, 
     print(f"::notice::warm done ok={summary.warmed} failed={summary.failed} skipped={summary.skipped}", flush=True)
     for result in summary.results:
         if result.reason == warm_mod.WARM_REASON_FAILED:
-            print(f"::error title=wxread 保活失败::{result.label or result.account_id} {result.note}", flush=True)
+            level = "warning" if result.warning else "error"
+            title = "wxread 保活预警" if result.warning else "wxread 保活失败"
+            print(f"::{level} title={title}::{result.label or result.account_id} {result.note}", flush=True)
     pending = [result for result in summary.results if result.notify]
     if pending:
         from . import notify
         settings = notification_settings(store, env)
+
+        def mark_warned(current: dict | None) -> dict | None:
+            if current is not None and int(current.get("warm_failures", 0)) == 1:
+                current["warm_warned"] = True
+            return current
+
+        def mark_notified(current: dict | None) -> dict | None:
+            if current is not None and current.get("status") == "needs_login" and int(current.get("warm_failures", 0)) >= 2:
+                current["warm_notified"] = True
+            return current
+
         for result in pending:
-            title, message = notify.render_failure(result.label or result.account_id, result.note, "重新扫码后会恢复每日阅读")
+            if result.warning:
+                title, message = notify.render_failure(
+                    result.label or result.account_id,
+                    result.note,
+                    "本次仍按原会话继续；下一次保活仍失败就需要在控制台重新扫码",
+                    subject="保活预警",
+                )
+                after_send = mark_warned
+            else:
+                title, message = notify.render_failure(result.label or result.account_id, result.note, "重新扫码后会恢复每日阅读")
+                after_send = mark_notified
             deliveries = notify.dispatch(settings, title, message)
             if all(delivery.ok for delivery in deliveries):
-                def mark_notified(current: dict | None) -> dict | None:
-                    if current is not None and current.get("status") == "needs_login" and int(current.get("warm_failures", 0)) >= 2:
-                        current["warm_notified"] = True
-                    return current
-                store.mutate_account(result.account_id, mark_notified, "chore(state): warm notification")
+                store.mutate_account(result.account_id, after_send, "chore(state): warm notification")
     if any(result.reason == warm_mod.WARM_REASON_STATE for result in summary.results):
         return EXIT_STATE
     return EXIT_ALL_FAILED if summary.failed and not summary.warmed else EXIT_OK

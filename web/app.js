@@ -413,7 +413,7 @@ function renderAll() {
     putText($("btn-alert-action"), data.needsLogin.includes(problem) ? "重新绑定" : "自动获取");
   }
   const schedule = state.settings.schedule || {};
-  putText($("plan-warm"), schedule.warm_hours === 0 || schedule.enabled === false ? "已关闭" : "每 6 小时");
+  putText($("plan-warm"), schedule.warm_hours === 0 || schedule.enabled === false ? "已关闭" : "每小时");
   const nowClock = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(Date.now());
   putText($("plan-next"), schedule.enabled === false ? "已暂停" : (nowClock < "01:07" ? "今天" : "明天") + " 01:07");
   const channels = state.settings.notifications?.enabled ? state.settings.notifications.channels || [] : [];
@@ -865,7 +865,7 @@ function bind() {
   });
   submit("connect-form", "btn-connect", connect);
   submit("edit-form", "btn-edit-save", saveAccount);
-  submit("schedule-form", "btn-schedule", async () => { await sendInstruction("schedule", { enabled: $("inp-auto-enabled").checked, warm_hours: $("inp-warm-enabled").checked ? 6 : 0 }); say("自动计划已保存。", "ok"); });
+  submit("schedule-form", "btn-schedule", async () => { await sendInstruction("schedule", { enabled: $("inp-auto-enabled").checked, warm_hours: $("inp-warm-enabled").checked ? 1 : 0 }); say("自动计划已保存。", "ok"); });
   submit("notify-form", "btn-notify", saveNotifications);
   $("acc-body").addEventListener("click", async event => {
     const button = event.target.closest("button[data-act]");

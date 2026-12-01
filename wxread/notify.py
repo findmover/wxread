@@ -84,8 +84,8 @@ def render_daily_report(records: list[Mapping], accounts: list[Mapping]) -> tupl
     return scrub(title), scrub("\n".join(lines) or "没有可运行账户，打开控制台扫码绑定。")
 
 
-def render_failure(account_label: str, reason: str, hint: str = "") -> tuple[str, str]:
-    title = f"{DEFAULT_SUBJECT_PREFIX} 需要重新扫码：{account_label}"
+def render_failure(account_label: str, reason: str, hint: str = "", subject: str = "需要重新扫码") -> tuple[str, str]:
+    title = f"{DEFAULT_SUBJECT_PREFIX} {subject}：{account_label}"
     text = f"账户：{account_label}\n原因：{reason}"
     if hint:
         text += f"\n建议：{hint}"

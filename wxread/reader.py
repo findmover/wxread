@@ -10,6 +10,7 @@ import logging
 import random
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import quote
 from uuid import uuid4
@@ -40,6 +41,7 @@ def reading_deadline(account: Account, pace: float = DEFAULT_PACE, override: flo
 
 LEVELS = ("L0", "L1", "L2", "L3")
 SESSION_ERRCODES = (-2012, -2013)
+SESSION_REFRESH_AGE = 55 * 60
 COOKIE_VARIANTS = (
     {"rq": "%2Fweb%2Fbook%2Fread", "ql": False},
     {"rq": "%2Fweb%2Fbook%2Fread", "ql": True},
@@ -120,6 +122,29 @@ class TransportResponse:
     payload: dict[str, Any]
     set_cookies: dict[str, str] = field(default_factory=dict)
     error: str = ""
+    # Set-Cookie 的属性（Max-Age / Expires），用来记录 wr_skey 的真实有效期
+    cookie_attrs: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+def cookie_attributes(jar: Any) -> dict[str, dict[str, Any]]:
+    """把 Set-Cookie 的属性抽出来：只留 name → {max_age, expires}，不保留值以外的东西。"""
+    attrs: dict[str, dict[str, Any]] = {}
+    if jar is None:
+        return attrs
+    try:
+        cookies = list(jar)
+    except TypeError:
+        return attrs
+    for cookie in cookies:
+        name = str(getattr(cookie, "name", "") or "")
+        if not name:
+            continue
+        expires = getattr(cookie, "expires", None)
+        attrs[name] = {
+            "max_age": getattr(cookie, "max_age", None),
+            "expires": expires.isoformat() if hasattr(expires, "isoformat") else None,
+        }
+    return attrs
 
 
 class Transport(Protocol):
@@ -134,7 +159,6 @@ class Transport(Protocol):
 
 class RequestsTransport:
     """真实网络实现：每次响应都回报 Set-Cookie（旧实现把它们丢掉了）。"""
-
     def __init__(self, session: requests.Session | None = None, timeout: float = DEFAULT_TIMEOUT) -> None:
         self.session = session or requests.Session()
         self.timeout = timeout
@@ -156,17 +180,18 @@ class RequestsTransport:
         except requests.RequestException as exc:
             raise TransportError(f"请求失败：{type(exc).__name__}") from exc
         set_cookies = {k: v for k, v in resp.cookies.items()}
+        cookie_attrs = cookie_attributes(resp.cookies)
         if resp.status_code != 200:
-            return TransportResponse(resp.status_code, {}, set_cookies, f"HTTP {resp.status_code}")
+            return TransportResponse(resp.status_code, {}, set_cookies, f"HTTP {resp.status_code}", cookie_attrs)
         if len(resp.content) > MAX_BODY_BYTES:
-            return TransportResponse(200, {}, set_cookies, "响应体过大")
+            return TransportResponse(200, {}, set_cookies, "响应体过大", cookie_attrs)
         try:
             data = resp.json()
         except ValueError:
-            return TransportResponse(200, {}, set_cookies, "响应不是合法 JSON")
+            return TransportResponse(200, {}, set_cookies, "响应不是合法 JSON", cookie_attrs)
         if not isinstance(data, dict):
-            return TransportResponse(200, {}, set_cookies, "响应不是 JSON 对象")
-        return TransportResponse(200, data, set_cookies)
+            return TransportResponse(200, {}, set_cookies, "响应不是 JSON 对象", cookie_attrs)
+        return TransportResponse(200, data, set_cookies, cookie_attrs=cookie_attrs)
 
 
 # ---------------------------------------------------------------- 结果
@@ -242,11 +267,43 @@ class Reader:
             self.account.cookies.update(response.set_cookies)  # 关键：Set-Cookie 必须合并
             if response.set_cookies.get("wr_skey"):
                 self.account.mark_renewed(response.set_cookies["wr_skey"])
+                self._remember_skey_ttl(self._attrs_of(response, "wr_skey"))
             if self.on_cookies:
                 self.on_cookies(self.account)
         if response.error or response.status_code != 200:
             raise TransportError(response.error or f"HTTP {response.status_code}")
         return response
+
+    @staticmethod
+    def _attrs_of(response: TransportResponse, name: str) -> Mapping[str, Any]:
+        attrs = getattr(response, "cookie_attrs", None) or {}
+        value = attrs.get(name)
+        return value if isinstance(value, Mapping) else {}
+
+    def _remember_skey_ttl(self, attrs: Mapping[str, Any]) -> None:
+        """记录服务端声明的 wr_skey 有效期，用来观察真实会话寿命（排错与调间隔都靠它）。"""
+        ttl: int | None = None
+        max_age = attrs.get("max_age")
+        if isinstance(max_age, (int, float)) and max_age > 0:
+            ttl = int(max_age)
+        else:
+            expires = attrs.get("expires")
+            if isinstance(expires, str) and expires.strip():
+                try:
+                    moment = datetime.fromisoformat(expires.strip().replace("Z", "+00:00"))
+                except ValueError:
+                    moment = None
+                if moment is not None:
+                    if moment.tzinfo is None:
+                        moment = moment.replace(tzinfo=timezone.utc)
+                    ttl = int((moment - datetime.now(timezone.utc)).total_seconds())
+        if ttl is None or ttl <= 0:
+            return
+        now = datetime.now(timezone.utc)
+        self.account.extra["skey_ttl_seconds"] = ttl
+        self.account.extra["skey_expires_at"] = (
+            (now + timedelta(seconds=ttl)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        )
 
     def renew(self) -> str:
         """renewal 拿完整 wr_skey（旧实现只取前 8 位）。"""
@@ -283,6 +340,32 @@ class Reader:
     def read_once(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return dict(self._post(READ_URL, payload).payload)
 
+    def refresh_if_stale(self, outcome: Outcome) -> None:
+        """开跑前先续一次：上次续期超过 55 分钟就先换新 skey，少付一次 -2012 的代价。
+
+        失败不打断主流程——主循环还有自己的分级与续期逻辑。
+        """
+        renewed_at = str(self.account.renewed_at or "").strip()
+        if not renewed_at:
+            return
+        try:
+            moment = datetime.fromisoformat(renewed_at.replace("Z", "+00:00"))
+        except ValueError:
+            return
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        if (datetime.now(timezone.utc) - moment).total_seconds() < SESSION_REFRESH_AGE:
+            return
+        try:
+            self.account.mark_renewed(self.renew())
+        except SessionInvalid:
+            log.warning("开跑前续期确认登录态失效，交给主循环判定")
+            return
+        except ReadError as exc:
+            log.info("开跑前续期未成功，按现有会话继续：%s", scrub(str(exc)))
+            return
+        outcome.renewals += 1
+
     # -- 主循环
 
     def run(self) -> Outcome:
@@ -299,6 +382,8 @@ class Reader:
         l1_streak = 0
         renewed_for: set[str] = set()
         fixed_book = False
+
+        self.refresh_if_stale(outcome)
 
         if self.pace and not self.should_stop():
             self.sleep(self.pace)

@@ -29,6 +29,8 @@ class WarmResult:
     note: str = ""
     level: str = "L0"
     notify: bool = False
+    # 只是预警（第一次确认失效），还没到"必须重扫"的程度
+    warning: bool = False
 
     def as_run(self) -> dict[str, Any]:
         return {
@@ -84,7 +86,7 @@ def warm_account(
         account.status = "ok"
         if account.note.startswith(("续期", "renewal")):
             account.note = ""
-        account.extra.update({"warm_failures": 0, "warm_notified": False})
+        account.extra.update({"warm_failures": 0, "warm_notified": False, "warm_warned": False})
         result.ok = True
         result.renewed_at = account.renewed_at or ""
     except reader_mod.SessionInvalid as exc:
@@ -97,6 +99,10 @@ def warm_account(
         if failures >= 2:
             account.mark_needs_login("续期连续2次确认登录失效，重新扫码绑定")
             result.notify = not account.extra.get("warm_notified", False)
+        else:
+            # 第一次明确失效就先报一声：宁可早一点知道，也不要等到第二天跑红才发现
+            result.warning = True
+            result.notify = not account.extra.get("warm_warned", False)
     except reader_mod.ReadError as exc:
         account.extra["warm_failures"] = 0
         result.reason = WARM_REASON_FAILED
@@ -114,7 +120,7 @@ def warm_account(
             result.ok = False
             result.reason = WARM_REASON_SKIPPED
             result.notify = False
-        elif saved.get("status") != "needs_login":
+        elif not result.warning and saved.get("status") != "needs_login":
             result.notify = False
     except StateError as exc:
         result.ok = False

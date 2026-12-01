@@ -1,10 +1,10 @@
 name: warm
 run-name: "warm ${{ inputs.request_id || github.run_id }}"
 
-# 每 6 小时续期一次（UTC 00/06/12/18 = 北京 08/14/20/02），让会话保持活跃。
+# 每小时续期一次：GitHub 的计划任务会延迟甚至整天漏跑，间隔越短越不容易等出会话失效。
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "0 * * * *"
   workflow_dispatch:
     inputs:
       request_id:

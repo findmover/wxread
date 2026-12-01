@@ -93,17 +93,27 @@ def test_success_clears_the_previous_login_failure(store):
     assert store.load_account("acc1")["warm_failures"] == 0
 
 
-def test_worker_notifies_once_after_two_login_failures(store, monkeypatch):
+def test_worker_warns_once_then_confirms_once(store, monkeypatch):
     from wxread import notify, worker
 
     store.save_account(make_account())
     store.save_settings({"notifications": {"enabled": True, "channels": ["email"], "email": {}}})
     sent = []
     monkeypatch.setattr(notify, "send", lambda channel, cfg, title, text: sent.append((title, text)) or notify.NotifyResult(channel, True))
-    for _attempt in range(3):
+    for _attempt in range(4):
         worker.cmd_warm(store, {}, transport_factory=RejectedTransport)
-    assert len(sent) == 1
-    assert "重新扫码" in sent[0][0]
+    assert len(sent) == 2, sent
+    assert "保活预警" in sent[0][0]
+    assert "重新扫码" in sent[1][0]
+
+
+def test_first_confirmed_failure_is_only_a_warning(store):
+    store.save_account(make_account())
+    summary = warm.warm_all(store, transport_factory=RejectedTransport, now_iso=lambda: "2026-11-24T01:00:00Z")
+    result = summary.results[0]
+    assert result.warning is True and result.notify is True and result.level == "L2"
+    saved = store.load_account("acc1")
+    assert saved["status"] == "ok" and saved["warm_failures"] == 1
 
 
 def test_save_failure_does_not_interrupt_the_other_accounts(store, monkeypatch):
