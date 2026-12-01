@@ -1,7 +1,8 @@
 // 原生控制台，所有管理指令在浏览器加密后直连GitHub。
-import * as gh from "./gh.js?v=5";
-import * as c from "./crypto.js?v=5";
-import * as vm from "./view-model.js?v=5";
+import * as gh from "./gh.js?v=6";
+import * as c from "./crypto.js?v=6";
+import * as vm from "./view-model.js?v=6";
+import { explain, brief, UiError } from "./errors.js?v=6";
 
 const $ = id => document.getElementById(id);
 const state = {
@@ -38,6 +39,51 @@ function say(message, kind = "") {
   toastTimer = setTimeout(() => { box.hidden = true; }, 3000);
 }
 function aborted() { return new DOMException("连接已结束", "AbortError"); }
+// 表单报错统一成三段：哪一项错了 / 为什么 / 怎么做，并把对应输入框标红聚焦。
+function clearFormError() {
+  const box = $("connect-error");
+  box.textContent = "";
+  box.hidden = true;
+  for (const label of document.querySelectorAll("#connect-form .field.invalid")) label.classList.remove("invalid");
+  for (const input of document.querySelectorAll("#connect-form [aria-invalid='true']")) input.removeAttribute("aria-invalid");
+}
+function renderFormError(failure) {
+  const box = $("connect-error");
+  clearFormError();
+  const ui = failure instanceof UiError ? failure : null;
+  if (!ui) {
+    putText(box, failure?.message || "连接失败");
+    box.hidden = false;
+    return;
+  }
+  const title = document.createElement("strong");
+  putText(title, ui.title);
+  box.append(title);
+  if (ui.detail) {
+    const detail = document.createElement("span");
+    detail.className = "err-detail";
+    putText(detail, ui.detail);
+    box.append(detail);
+  }
+  if (ui.action) {
+    const action = document.createElement("span");
+    action.className = "err-action";
+    putText(action, "怎么做：" + ui.action);
+    box.append(action);
+  }
+  if (ui.field) {
+    const input = $("inp-" + ui.field);
+    if (input) {
+      const label = input.closest("label");
+      if (label) label.classList.add("invalid");
+      input.closest("details")?.setAttribute("open", "");
+      input.setAttribute("aria-invalid", "true");
+      input.focus();
+      if (input.type === "password") input.select();
+    }
+  }
+  box.hidden = false;
+}
 function current(epoch) { return epoch === state.epoch && !state.controller?.signal.aborted; }
 function check(epoch) { if (!current(epoch)) throw aborted(); }
 function delay(ms, signal) {
@@ -126,8 +172,9 @@ async function connect(restoring = false) {
   const token = $("inp-token").value.trim();
   const stateKeyText = $("inp-statekey").value.trim();
   const branch = $("inp-branch").value.trim() || "wxread-state";
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error("仓库填写 owner/repo。");
-  if (!token || !stateKeyText) throw new Error("填入token和状态密钥后连接。");
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw uiErr("repo", "仓库格式不对", `现在填的是「${repo || "空"}」。`, "写成 owner/repo，例如 maroubao/wxread。");
+  if (!token) throw uiErr("token", "还没填 GitHub token", "token 那一格是空的。", "去 GitHub 生成 fine-grained token（Contents、Actions 读写）后粘贴。");
+  if (!stateKeyText) throw uiErr("statekey", "还没填状态密钥", "密钥那一格是空的。", "粘贴与 Secret WXREAD_STATE_KEY 相同的一整行（44 位）。");
   const key = c.stateKeyFromBase64(stateKeyText);
   const previousExpiry = restoring ? Number(state.cfg.expiresAt) || 0 : 0;
   stopConnection(true);
@@ -142,17 +189,33 @@ async function connect(restoring = false) {
   state.settings = {};
   state.revision = null;
   state.status = "connecting";
-  $("connect-error").hidden = true;
+  clearFormError();
   renderAll();
   const epoch = state.epoch;
+  const step = async (on, run) => {
+    try {
+      return await run();
+    } catch (error) {
+      if (!current(epoch)) throw error;
+      throw explain(error, { repo, branch, on }) || error;
+    }
+  };
   try {
-    const control = await gh.getJson(state.cfg, "control.json");
-    check(epoch);
-    if (!control?.public_key) throw new Error("状态分支尚未初始化，先运行control.yml的init。");
+    // 先验 token 与仓库，再验分支，最后才碰密文：这样报错一定指向真正错的那一格。
+    const info = await step("repo", () => gh.getRepo(state.cfg));
+    if (!info || !info.full_name) throw uiErr("repo", "这个地址不是仓库", `GitHub 上没有 ${repo} 这个仓库。`, "检查 owner/repo 拼写。");
+    const tip = await step("branch", () => gh.latestBranchCommit(state.cfg));
+    if (!tip) {
+      throw uiErr("branch", `状态分支 ${branch} 不存在`, "仓库里找不到这个分支，或者 token 看不到它。", "运行一次 control.yml 的 init 建分支，或展开「状态分支」改成实际名称。");
+    }
+    const control = await step("file", () => gh.getJson(state.cfg, "control.json"));
+    if (!control?.public_key) {
+      throw uiErr("branch", "状态分支还没初始化", `分支 ${branch} 上没有 control.json。`, "运行一次 control.yml 的 init，再回来连接。");
+    }
     state.publicKey = c.b64d(control.public_key);
-    if (state.publicKey.length !== 32) throw new Error("指令公钥无效。");
+    if (state.publicKey.length !== 32) throw uiErr("branch", "control.json 里的公钥无效", "public_key 解出来不是 32 字节。", "重新运行 control.yml 的 init 生成公钥。");
     state.keyVersion = Number(control.key_version || 1);
-    await refreshAll(true);
+    await step("statekey", () => refreshAll(true));
     check(epoch);
     state.status = "connected";
     try {
@@ -167,22 +230,35 @@ async function connect(restoring = false) {
     state.refreshTimer = setInterval(() => refreshAll().catch(reportError), 20000);
     restoreQrSession();
     renderAll();
-    say("已连接，账户状态已同步。", "ok");
+    say(tokenExpiryNotice() || "已连接，账户状态已同步。", tokenExpiryNotice() ? "warn" : "ok");
   } catch (error) {
     if (!current(epoch)) return;
     state.status = "error";
-    putText($("connect-error"), error.message);
-    $("connect-error").hidden = false;
+    const ui = explain(error, { repo, branch }) || null;
+    renderFormError(ui || error);
     showDialog("connect-dialog");
-    discardStaleCredentials(error.message, restoring);
+    discardStaleCredentials(ui, restoring);
     renderAll();
     throw error;
   }
 }
+function uiErr(field, title, detail = "", action = "") {
+  return new UiError({ field, title, detail, action });
+}
+// token 快过期时提前提醒，别等哪天突然 Bad credentials 才反应过来。
+function tokenExpiryNotice() {
+  const raw = gh.getTokenExpiry();
+  if (!raw) return "";
+  const when = new Date(raw);
+  if (Number.isNaN(when.getTime())) return "";
+  const days = Math.ceil((when.getTime() - Date.now()) / 86400000);
+  if (days > 7) return "";
+  return `已连接。这个 token ${days <= 0 ? "今天" : days + " 天后"}到期，到期前记得换一个。`;
+}
 // 状态密钥换过之后，浏览器里记住的旧密钥必然读不动新密文。清掉本机凭据并留空密钥框，
 // 避免每次打开页面都用错钥自动连接、把错误当成“服务端坏了”。
-function discardStaleCredentials(message, restoring) {
-  if (!restoring || !/解密失败/.test(String(message || ""))) return;
+function discardStaleCredentials(ui, restoring) {
+  if (!restoring || !ui || ui.field !== "statekey") return;
   const { token } = state.cfg;
   const repo = state.cfg.repo, branch = state.cfg.branch;
   gh.clearConfig();
@@ -191,7 +267,6 @@ function discardStaleCredentials(message, restoring) {
   $("inp-token").value = token || "";
   $("inp-statekey").value = "";
   $("inp-remember").checked = false;
-  say("状态密钥已更换，粘贴新的状态密钥后再连接。", "warn");
 }
 async function encryptedFile(cfg, key, path) {
   const epoch = state.epoch;
@@ -216,7 +291,7 @@ async function loadAccounts(cfg, key) {
       return { ...value, id };
     } catch (error) {
       if (error.name === "AbortError") throw error;
-      return { id, label: "无法读取", status: "bad", note: error.message, enabled: false };
+      return { id, label: "无法读取", status: "bad", note: brief(error) || "账户文件解不开", enabled: false };
     }
   }));
   return accounts.sort((left, right) => String(left.id).localeCompare(String(right.id)));
@@ -584,7 +659,7 @@ async function pollQr(startedAt = Date.now(), shownPath = null) {
         if (session.cancelled) return;
         if (state.qrSession?.id !== sessionId) throw error;
         if (error.name === "AbortError" || [401, 403].includes(error.status)) throw error;
-        putText($("qr-hint"), "暂未确认绑定结果：" + error.message);
+        putText($("qr-hint"), "暂未确认绑定结果：" + (brief(error, { repo: state.cfg.repo, branch: state.cfg.branch }) || "稍后会继续重试。"));
       }
       await delay(QR_POLL_MS, session.cfg.signal);
     }
@@ -815,7 +890,11 @@ async function accountAction(button) {
   if (action === "capture") { await sendInstruction("capture", { account_id: account.id }); say("阅读参数已自动更新。", "ok"); }
 }
 function reportError(error) {
-  if (error?.name !== "AbortError") say(error.message || "操作暂未确认。", "bad");
+  if (error?.name === "AbortError") return;
+  // 连接弹窗里已经把「哪一项错了 / 为什么 / 怎么做」摊开写了，底部提示条就不再重复一遍。
+  const box = $("connect-error");
+  if (box && !box.hidden && box.textContent.trim()) return;
+  say(brief(error, { repo: state.cfg.repo, branch: state.cfg.branch }) || "操作暂未确认。", "bad");
 }
 function click(id, handler) {
   $(id).addEventListener("click", async event => {

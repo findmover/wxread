@@ -19,9 +19,17 @@ export function resetTokenExpiry() {
 export class GhError extends Error {
   constructor(message, status, body) {
     super(message);
+    this.name = "GhError";
     this.status = status;
     this.body = body;
+    this.rateLimitRemaining = null;
+    this.rateLimitReset = null;
   }
+}
+
+/** 仓库本身可读？用来把「token 无效」和「仓库名写错」分成两句人话。 */
+export async function getRepo({ repo, token, signal }) {
+  return request(`/repos/${repo}`, { token, signal });
 }
 
 export function readConfig() {
@@ -87,7 +95,11 @@ async function request(path, { token, method = "GET", body, accept, signal } = {
     let parsed;
     try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
     if (!response.ok) {
-      throw new GhError((parsed && parsed.message) || "GitHub API " + response.status, response.status, parsed);
+      const failure = new GhError((parsed && parsed.message) || "GitHub API " + response.status, response.status, parsed);
+      // 限流与剩余额度交给 errors.js 判断，好把「额度用完」和「权限不够」分开说。
+      failure.rateLimitRemaining = response.headers.get("x-ratelimit-remaining");
+      failure.rateLimitReset = response.headers.get("x-ratelimit-reset");
+      throw failure;
     }
     return parsed;
   } catch (error) {

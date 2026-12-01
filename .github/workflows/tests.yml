@@ -71,5 +71,6 @@ jobs:
         run: |
           node --check web/app.js
           node --check web/crypto.js
+          node --check web/errors.js
           node --check web/gh.js
           node --check web/view-model.js
