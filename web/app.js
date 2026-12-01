@@ -174,9 +174,24 @@ async function connect(restoring = false) {
     putText($("connect-error"), error.message);
     $("connect-error").hidden = false;
     showDialog("connect-dialog");
+    discardStaleCredentials(error.message, restoring);
     renderAll();
     throw error;
   }
+}
+// 状态密钥换过之后，浏览器里记住的旧密钥必然读不动新密文。清掉本机凭据并留空密钥框，
+// 避免每次打开页面都用错钥自动连接、把错误当成“服务端坏了”。
+function discardStaleCredentials(message, restoring) {
+  if (!restoring || !/解密失败/.test(String(message || ""))) return;
+  const { token } = state.cfg;
+  const repo = state.cfg.repo, branch = state.cfg.branch;
+  gh.clearConfig();
+  $("inp-repo").value = repo || "";
+  $("inp-branch").value = branch || "wxread-state";
+  $("inp-token").value = token || "";
+  $("inp-statekey").value = "";
+  $("inp-remember").checked = false;
+  say("状态密钥已更换，粘贴新的状态密钥后再连接。", "warn");
 }
 async function encryptedFile(cfg, key, path) {
   const epoch = state.epoch;
