@@ -40,7 +40,7 @@ ACTIONS = (
 )
 DEFAULT_SKEW = 60
 DEFAULT_DAILY = "01:07"
-DEFAULT_WARM_HOURS = 6
+DEFAULT_WARM_HOURS = 1
 PUBLIC_KEY_LEN = 32
 
 
@@ -392,9 +392,9 @@ def handle_schedule(ctx: ControlContext, payload: Mapping[str, Any]) -> dict:
                 raise ControlError("每日时间由read.yml固定为01:07，修改时间需修改工作流cron")
         if "warm_hours" in payload:
             hours = int(payload["warm_hours"])
-            if hours not in (0, DEFAULT_WARM_HOURS):
-                raise ControlError("保活由warm.yml固定为每6小时，可设置0关闭")
-            schedule["warm_hours"] = hours
+            if hours not in (0, DEFAULT_WARM_HOURS, 6):  # 6 是旧默认值，旧页面仍会提交
+                raise ControlError("保活由warm.yml固定为每小时，可设置0关闭")
+            schedule["warm_hours"] = DEFAULT_WARM_HOURS if hours else 0
         schedule["daily"] = DEFAULT_DAILY
         schedule["warm_hours"] = 0 if schedule.get("warm_hours") == 0 else DEFAULT_WARM_HOURS
         settings["schedule"] = schedule

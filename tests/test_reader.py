@@ -103,6 +103,40 @@ def test_set_cookie_is_merged():
     assert account.cookies["wr_skey"] == "rotated123"
 
 
+def test_skey_ttl_is_recorded_from_set_cookie_attributes():
+    script = [
+        TransportResponse(
+            200,
+            {"succ": 1, "synckey": "s1"},
+            {"wr_skey": "k" * 32},
+            "",
+            {"wr_skey": {"max_age": 432000, "expires": None}},
+        )
+    ]
+    reader, account, _transport, _ = make_reader(script, target=1)
+    reader.run()
+    assert account.extra["skey_ttl_seconds"] == 432000
+    assert account.extra["skey_expires_at"].endswith("Z")
+
+
+def test_stale_session_renews_before_the_first_read():
+    reader, account, transport, _ = make_reader([renew_ok("fresh-skey-1"), ok("s1")], target=1)
+    account.renewed_at = "2020-01-01T00:00:00Z"
+    outcome = reader.run()
+    assert transport.urls()[0] == RENEW_URL
+    assert account.cookies["wr_skey"] == "fresh-skey-1"
+    assert outcome.renewals == 1 and outcome.read_count == 1
+
+
+def test_recent_renewal_skips_the_preflight_call():
+    from datetime import datetime, timezone
+
+    reader, account, transport, _ = make_reader([ok("s1")], target=1)
+    account.renewed_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    reader.run()
+    assert transport.urls() == [READ_URL]
+
+
 def test_no_synckey_triggers_chapter_infos_then_recovers():
     reader, _account, transport, _ = make_reader([no_sync(), ok("s1"), ok("s2")], target=2)
     outcome = reader.run()

@@ -12,7 +12,7 @@ Implementation:
 - Write encrypted data only to the state branch, default wxread-state. CAS transforms must preserve concurrent edits, new login credentials and run idempotency.
 - Keep full wr_skey, numeric payload fields and zero values. Save rotated cookies even on failed responses.
 - Keep bounded retry/recovery, account isolation and persisted progress. Stop requests must match account and run_id.
-- Keep read/warm mutually exclusive and shard budgets below Actions limits. Default schedule is Beijing 01:07 and six-hour renewal; page switches and workflow behavior must agree.
+- Keep read/warm mutually exclusive and shard budgets below Actions limits. Default schedule is Beijing 01:07 and hourly renewal; page switches and workflow behavior must agree.
 - Default browser credentials are ephemeral; opt-in remembering lasts 24 hours. Abort callbacks after disconnect, preserve editing focus, and never treat an unreadable receipt as success.
 - Keep Feishu daily summaries distinct from other channels' exception alerts. Notification errors must not erase reading results.
 
