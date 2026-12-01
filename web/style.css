@@ -165,7 +165,12 @@ summary { min-height: var(--sp-7); display: flex; align-items: center; gap: var(
 summary::before { content: "›"; }
 details[open] > summary::before { content: "⌄"; }
 :is(summary, .bar-col):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.form-error { margin-top: var(--sp-3); color: var(--danger-text); }
+.form-error { margin-top: var(--sp-3); padding: var(--sp-3) var(--sp-4); color: var(--danger-text); background: var(--danger-bg); border: 1px solid var(--danger-text); border-radius: var(--r-md); overflow-wrap: anywhere; }
+.form-error strong { display: block; margin-bottom: var(--sp-1); }
+.form-error .err-detail, .form-error .err-action { display: block; color: var(--text-2); font-size: var(--fs-sm); }
+.form-error .err-action { margin-top: var(--sp-1); }
+.field.invalid > span { color: var(--danger-text); }
+.field.invalid :is(input, select) { border-color: var(--danger-text); }
 .settings-dialog { width: min(560px, calc(100% - var(--sp-6))); }
 .settings-section { margin-top: var(--sp-5); }
 .channel-select { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--sp-2); border: 0; padding: 0; margin: var(--sp-3) 0 0; }
