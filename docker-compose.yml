@@ -10,7 +10,15 @@ services:
       # 阅读次数（每次 30 秒），默认40为20分钟
       READ_NUM: 40
 
+      # 官方 Skill API Key（可选）；配置 DAILY_TARGET_MINUTES 后按今日时长补差额
+      WEREAD_API_KEY: ""
+      # 今日目标阅读时长（分钟），0=不启用
+      DAILY_TARGET_MINUTES: 0
+      # 只读抓包里的书：0=随机书籍（默认），1=只读 curl 里的书（解析不到会报错推送）
+      PIN_BOOK: 0
+
       # 微信读书 curl bash 命令（必需）
+      # 默认随机书籍；PIN_BOOK=1 时只读这条 curl 里的书，换书请重新抓包
       # 使用 | 表示多行字符串，下一行开始粘贴完整的 curl 命令
       WXREAD_CURL_BASH: |
         curl 'https://weread.qq.com/web/book/read' \
