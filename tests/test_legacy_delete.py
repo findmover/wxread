@@ -30,9 +30,10 @@ def test_worker_does_not_recreate_account_deleted_after_loading(store, monkeypat
 
     def loaded_then_deleted(_store, _env):
         store.delete_account(account.id)
-        return [account]
+        return [account], []
 
-    monkeypatch.setattr(worker, "load_accounts", loaded_then_deleted)
+    # cmd_read 现在走 load_accounts_result；兼容入口 load_accounts 的行为保持一致
+    monkeypatch.setattr(worker, "load_accounts_result", loaded_then_deleted)
     worker.cmd_read(store, env_base(), transport_factory=lambda: FakeTransport([]), sleep=lambda _s: None)
     assert store.load_account(account.id) is None
     assert store.recent_runs()[0]["read_count"] == 0

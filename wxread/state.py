@@ -31,6 +31,8 @@ log = logging.getLogger("wxread.state")
 
 CONTROL_PATH = "control.json"
 SETTINGS_PATH = "settings.enc.json"
+HEALTH_PATH = "health.enc.json"
+NOTIFICATION_LEDGER_PATH = "notifications/ledger.enc.json"
 ACCOUNTS_DIR = "accounts"
 RUNS_DIR = "runs"
 SESSIONS_DIR = "sessions"
@@ -529,6 +531,62 @@ class StateStore:
             collected.extend(self.load_runs(month))
         collected.sort(key=lambda item: str(item.get("started_at", "")), reverse=True)
         return collected[:limit]
+
+    # -- health and notification ledger
+
+    def load_health(self) -> dict | None:
+        return self.read_encrypted(HEALTH_PATH)
+
+    def save_heartbeat(self, mode: str, **entry: Any) -> dict | None:
+        """记录最近一次 read/warm/scheduler 心跳；内容加密并与账户/settings 分开 CAS。"""
+        if mode not in {"read", "warm", "scheduler"}:
+            raise StateError(f"未知心跳类型：{mode}")
+
+        def update(current: dict | None) -> dict:
+            health = deepcopy(current or {})
+            record = deepcopy(dict(entry))
+            record.setdefault("at", utcnow_iso())
+            health[mode] = record
+            return health
+
+        return self.mutate_encrypted(HEALTH_PATH, update, f"chore(state): {mode} heartbeat")
+
+    def load_notification_ledger(self) -> dict | None:
+        return self.read_encrypted(NOTIFICATION_LEDGER_PATH)
+
+    def notification_status(self, key: str) -> dict | None:
+        ledger = self.load_notification_ledger() or {}
+        entries = ledger.get("entries")
+        entry = entries.get(key) if isinstance(entries, dict) else None
+        return deepcopy(entry) if isinstance(entry, dict) else None
+
+    def record_notification(self, key: str, status: str, *, detail: str = "", batch_id: str = "", label: str = "") -> dict | None:
+        """记录通知结果；仅存去重和排查字段，不存 webhook、令牌或正文。"""
+        if status not in {"sent", "failed", "skipped"}:
+            raise StateError(f"未知通知状态：{status}")
+
+        def update(current: dict | None) -> dict:
+            ledger = deepcopy(current or {"schema": 1, "entries": {}})
+            entries = ledger.get("entries")
+            if not isinstance(entries, dict):
+                raise StateReadError("notifications/ledger 结构异常")
+            entries[key] = {
+                "status": status,
+                "at": utcnow_iso(),
+                "batch_id": batch_id,
+                "label": label,
+                "detail": detail[:300],
+            }
+            if len(entries) > 500:
+                newest = sorted(
+                    entries.items(),
+                    key=lambda item: str(item[1].get("at", "")) if isinstance(item[1], dict) else "",
+                    reverse=True,
+                )[:500]
+                entries = dict(newest)
+            return {"schema": 1, "entries": entries}
+
+        return self.mutate_encrypted(NOTIFICATION_LEDGER_PATH, update, f"chore(state): notification {key.split(':', 1)[0]}")
 
     # -- sessions（防重放）
 

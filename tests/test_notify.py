@@ -56,3 +56,42 @@ def test_dispatch_uses_channel_config():
     finally:
         notify._SENDERS["feishu"] = original
     assert results and seen["feishu"] == {"webhook": "https://x"}
+
+
+def test_read_alert_has_alhaitham_style_and_actionable_text():
+    title, text = notify.render_read_alert(
+        {
+            "label": "主号",
+            "level": "L3",
+            "reason": "renew_failed",
+            "read_count": 0,
+            "target_count": 40,
+            "account_id": "aaaaaaaaaaaa",
+        }
+    )
+    assert "需要重新扫码：主号" in title
+    assert "状态：需要重新扫码" in text
+    assert "进度：0/40 次" in text
+    assert "原因：renew_failed" in text
+    assert "麻烦事" in text
+    assert "重新扫码" in text
+    assert "https://www.miyoushe.com/ys/article/61444429" in text
+
+
+def test_read_alert_marks_interrupted_and_state_failures_distinctly():
+    interrupted_title, interrupted = notify.render_read_alert({"label": "主号", "reason": "interrupted_timeout", "read_count": 10, "target_count": 40})
+    state_title, state = notify.render_read_alert({"label": "主号", "reason": "state_write_failed", "state_error": True, "read_count": 40, "target_count": 40})
+    assert "阅读已停止" in interrupted_title and "计划有变" in interrupted
+    assert "阅读结果保存失败" in state_title and "预期之外" in state
+
+
+def test_stall_failure_uses_alhaitham_line_and_keeps_reason():
+    title, text = notify.render_failure(
+        "调度停摆",
+        "read 心跳已超过 26 小时",
+        subject="阅读停摆提醒",
+    )
+    assert "阅读停摆提醒" in title
+    assert "read 心跳已超过 26 小时" in text
+    assert "一旦秩序被破坏" in text
+    assert "https://www.miyoushe.com/ys/article/61444429" in text

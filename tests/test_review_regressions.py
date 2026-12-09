@@ -95,7 +95,7 @@ def test_successful_capture_supersedes_failed_old_reader_even_without_cookie_cha
     assert saved["cookies"] == initial["cookies"]
     assert saved["status"] == "ok"
     assert saved["read_payload"]["pc"] == ("new-pc" if change_payload else initial["read_payload"]["pc"])
-    assert record["reason"] == "cancelled" and saved["progress"]["status"] == "cancelled"
+    assert record["reason"] == "superseded" and saved["progress"]["status"] == "superseded"
 
 
 def test_l2_then_stop_records_cancellation_without_exception_alert(store, monkeypatch):

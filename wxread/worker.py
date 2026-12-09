@@ -33,9 +33,10 @@ import threading
 from datetime import datetime, timezone
 from typing import Mapping
 
-from .crypto import CryptoFailure, b64d
 from .accounts import Account, AccountError, MissingFieldsError, clamp_target_count, from_legacy
-from .jobs import JobEvent, JobRunner
+from .crypto import CryptoFailure, b64d
+from .health import READ_THRESHOLD_HOURS, STATUS_OK, evaluate_health
+from .jobs import JobEvent, JobRunner, parse_batch_deadline
 from .logsafe import scrub
 from .reader import DEFAULT_PACE, reading_deadline
 from .state import DEFAULT_BRANCH, GitHubContents, StateError, StateStore, utcnow_iso
@@ -122,9 +123,14 @@ def build_store(env: Mapping[str, str], backend=None) -> StateStore:
     return store
 
 
-def load_accounts(store: StateStore, env: Mapping[str, str]) -> list[Account]:
-    """状态分支里已有的账户优先；为空时才读旧 secret（并迁移）。"""
+def load_accounts_result(store: StateStore, env: Mapping[str, str]) -> tuple[list[Account], list[str]]:
+    """加载账户，同时报告损坏账户；返回 (accounts, errors)。
+
+    errors 是脱敏后的损坏原因列表，只用于日志和退出码判定，不含凭据内容。
+    兼容入口 `load_accounts` 仍然只返回列表。
+    """
     accounts: list[Account] = []
+    errors: list[str] = []
     account_ids = store.list_account_ids()
     for account_id in account_ids:
         try:
@@ -133,16 +139,17 @@ def load_accounts(store: StateStore, env: Mapping[str, str]) -> list[Account]:
                 continue
             accounts.append(Account.from_dict(payload, account_id))
         except (AccountError, StateError, ValueError, TypeError) as exc:
+            errors.append(scrub(f"{account_id}: {exc}"))
             log.error("账户 %s 数据损坏：%s", account_id, scrub(str(exc)))
     if account_ids:
-        return sorted(accounts, key=lambda item: item.id)
+        return sorted(accounts, key=lambda item: item.id), errors
 
     legacy_curl = _env(env, "WXREAD_CURL_BASH")
     legacy_json = _env(env, "WXREAD_ACCOUNTS_JSON")
     if not legacy_curl and not legacy_json:
-        return []
+        return [], errors
     if store.load_settings().get("legacy_import_disabled"):
-        return []
+        return [], errors
     try:
         migrated = from_legacy(legacy_curl, legacy_json)
     except (AccountError, MissingFieldsError) as exc:
@@ -151,7 +158,12 @@ def load_accounts(store: StateStore, env: Mapping[str, str]) -> list[Account]:
         store.save_account(account.to_dict(), f"chore(state): migrate {account.id}")
         log.info("已迁移账户 %s（%s）", account.id, account.label)
     store.mutate_settings(lambda settings: {**settings, "legacy_import_disabled": True})
-    return sorted(migrated, key=lambda item: item.id)
+    return sorted(migrated, key=lambda item: item.id), errors
+
+
+def load_accounts(store: StateStore, env: Mapping[str, str]) -> list[Account]:
+    """状态分支里已有的账户优先；为空时才读旧 secret（并迁移）。"""
+    return load_accounts_result(store, env)[0]
 
 
 def apply_env_overrides(accounts: list[Account], env: Mapping[str, str]) -> None:
@@ -224,6 +236,18 @@ def notification_settings(store: StateStore, env: Mapping[str, str]) -> dict:
     return settings
 
 
+def _alert_channels(settings: Mapping) -> list[str]:
+    """告警渠道：尊重用户配置，但已配置飞书 webhook 时确保失败告警能到飞书。"""
+    notifications = settings.get("notifications") or {}
+    if not notifications.get("enabled"):
+        return []
+    channels = [str(channel) for channel in notifications.get("channels") or []]
+    feishu = notifications.get("feishu") or {}
+    if "feishu" not in channels and feishu.get("webhook"):
+        channels.append("feishu")
+    return channels
+
+
 def read_options(env: Mapping[str, str]) -> tuple[float, float | None]:
     try:
         pace = float(_env(env, "WXREAD_PACE", str(DEFAULT_PACE)))
@@ -237,8 +261,12 @@ def read_options(env: Mapping[str, str]) -> tuple[float, float | None]:
     return pace, deadline or None
 
 
-def read_matrix(accounts: list[Account], pace: float, deadline: float | None) -> dict:
-    groups = []
+def _shards(accounts: list[Account], pace: float, deadline: float | None) -> list[tuple[list[str], float]]:
+    """与 read_matrix 同口径的分片：每片最多 5 个账户、预算不超过 330 分钟。
+
+    返回 [(account_ids, 预算秒)]，顺序与 read_matrix 一致；停用/需扫码账户不进片。
+    """
+    groups: list[tuple[list[str], float]] = []
     ids: list[str] = []
     seconds = 0.0
     for account in accounts:
@@ -246,58 +274,269 @@ def read_matrix(accounts: list[Account], pace: float, deadline: float | None) ->
             continue
         budget = reading_deadline(account, pace, deadline)
         if ids and (len(ids) >= 5 or seconds + budget > 330 * 60):
-            groups.append({"account_ids": ",".join(ids), "timeout_minutes": math.ceil(seconds / 60) + 3})
+            groups.append((ids, seconds))
             ids, seconds = [], 0.0
         ids.append(account.id)
         seconds += budget
     if ids:
-        groups.append({"account_ids": ",".join(ids), "timeout_minutes": math.ceil(seconds / 60) + 3})
-    return {"include": groups}
+        groups.append((ids, seconds))
+    return groups
+
+
+def read_matrix(accounts: list[Account], pace: float, deadline: float | None) -> dict:
+    return {
+        "include": [
+            {"account_ids": ",".join(ids), "timeout_minutes": math.ceil(seconds / 60) + 3}
+            for ids, seconds in _shards(accounts, pace, deadline)
+        ]
+    }
+
+
+def _planned_ids(env: Mapping[str, str], accounts: list[Account]) -> list[str]:
+    """本次批次的计划账户集合：WXREAD_PLANNED_IDS 优先；否则只取实际会进 read matrix 的账户。
+
+    回退集合过滤到 enabled 且 status=="ok"，避免把停用/需扫码账户误报成 not_run。
+    """
+    raw = (_env(env, "WXREAD_PLANNED_IDS") or "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = raw
+        if isinstance(parsed, list):
+            items = [str(item).strip() for item in parsed if str(item).strip()]
+        else:
+            items = [item.strip() for item in str(parsed).split(",") if item.strip()]
+    else:
+        items = [account.id for account in accounts if account.enabled and account.status == "ok"]
+    seen: set[str] = set()
+    planned: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            planned.append(item)
+    return planned
+
+
+def _run_created_at(store: StateStore, env: Mapping[str, str]) -> int | None:
+    """调度运行时 GitHub 接收本次 run 的时间（epoch 秒）；手动运行/读取失败返回 None。"""
+    run_id = _env(env, "GITHUB_RUN_ID")
+    if not run_id or not str(run_id).isdigit():
+        return None
+    created = getattr(store.backend, "run_created_at", None)
+    if not callable(created):
+        return None
+    try:
+        return int(created(str(run_id)))
+    except (StateError, ValueError, TypeError) as exc:
+        log.warning("读取 run created_at 失败，不设绝对截止：%s", scrub(str(exc)))
+        return None
+
+
+def _safe_heartbeat(store: StateStore, env: Mapping[str, str], mode: str) -> None:
+    """写批处理心跳；失败只记日志，不让阅读/保活因此失败。"""
+    try:
+        store.save_heartbeat(
+            mode,
+            batch_id=str(_env(env, "WXREAD_BATCH_ID") or _env(env, "GITHUB_RUN_ID") or ""),
+            run_id=_env(env, "GITHUB_RUN_ID") or "",
+        )
+    except StateError as exc:
+        log.warning("%s 心跳写入失败：%s", mode, scrub(str(exc)))
+
+
+DAILY_REPORT_LEDGER = "daily_report"
+READ_STALL_LEDGER = "read_stall"
+HEARTBEAT_MIN_INTERVAL = 600  # scheduler 心跳最小写入间隔（秒）
+
+
+def _daily_report_ledger_key(batch_id: str) -> str:
+    return f"daily:{batch_id}:{DAILY_REPORT_LEDGER}"
+
+
+def _send_daily_summary(store: StateStore, env: Mapping[str, str], records: list[Mapping], accounts: list[Mapping]) -> str:
+    """渲染并发送飞书日报，结果写 notification ledger；返回 sent/skipped/failed。
+
+    同批次只发一次：ledger 已 sent 直接跳过；failed 允许重发；skipped 记原因。
+    发送失败不抛出、不吞阅读结果，由调用方决定退出码。
+    """
+    from . import notify
+
+    batch_id = str(_env(env, "WXREAD_BATCH_ID") or _env(env, "GITHUB_RUN_ID") or "")
+    key = _daily_report_ledger_key(batch_id)
+    try:
+        existing = store.notification_status(key)
+    except StateError as exc:
+        log.warning("读取通知 ledger 失败，按未发送处理：%s", scrub(str(exc)))
+        existing = None
+    if existing and existing.get("status") == "sent":
+        log.info("批次 %s 日报已发送，跳过重发", batch_id)
+        return "sent"
+    title, message = notify.render_daily_report(records, accounts)
+    settings = notification_settings(store, env)
+    notifications = settings.get("notifications") or {}
+    if not notifications.get("enabled") or "feishu" not in notifications.get("channels", []):
+        _record_ledger(store, key, "skipped", batch_id=batch_id, detail="飞书日报未启用")
+        log.info("飞书日报未启用，跳过本批发送")
+        return "skipped"
+    deliveries = notify.dispatch(settings, title, message, channels=["feishu"])
+    accepted = bool(deliveries) and all(delivery.ok for delivery in deliveries)
+    detail = "; ".join(scrub(delivery.detail) for delivery in deliveries if not delivery.ok)
+    _record_ledger(store, key, "sent" if accepted else "failed", batch_id=batch_id, detail=detail)
+    return "sent" if accepted else "failed"
+
+
+def _record_ledger(store: StateStore, key: str, status: str, *, batch_id: str = "", detail: str = "") -> None:
+    try:
+        store.record_notification(key, status, batch_id=batch_id, detail=detail[:300])
+    except StateError as exc:
+        log.warning("通知 ledger 写入失败：%s", scrub(str(exc)))
+
+
+def _read_stall_alert(store: StateStore, env: Mapping[str, str], accounts: list[Account]) -> None:
+    """read 心跳记录存在但超 26 小时（或 at 无效/缺失）、且有启用账户时，发一条异常提醒。
+
+    “从未记录过 read 心跳”（health 缺失、或 health.read 不是 dict）只记录调度健康状态，
+    不发 read_stall 告警，也不用当天日期造 ledger key——首次启用不应被当成停摆。
+    warm 过期只展示、不额外告警；本函数吞掉状态层错误，不影响阅读/保活结果。
+    """
+    from . import notify
+
+    try:
+        health = store.load_health()
+    except StateError as exc:
+        log.warning("读取 health 失败，跳过停摆检查：%s", scrub(str(exc)))
+        return
+    raw_read = health.get("read") if isinstance(health, dict) else None
+    now = datetime.now(timezone.utc)
+    report = evaluate_health(health, now, has_enabled_accounts=any(account.enabled for account in accounts))
+    if report.status != STATUS_OK:
+        log.info("调度健康：%s（%s）", report.status, "，".join(report.reasons))
+    read = report.read
+    if not isinstance(raw_read, dict):
+        # 从未记录过 read 心跳：不告警、不写 ledger
+        return
+    read_stalled = read.at is None or (report.read_age_seconds is not None and report.read_age_seconds > READ_THRESHOLD_HOURS * 3600)
+    if not read_stalled or not any(account.enabled for account in accounts):
+        return
+    valid_at = read.at is not None
+    read_date = read.at.astimezone(timezone.utc).date().isoformat() if valid_at else now.date().isoformat()
+    key = f"daily:{read_date}:{READ_STALL_LEDGER}"
+    try:
+        existing = store.notification_status(key)
+    except StateError:
+        existing = None
+    if existing and existing.get("status") == "sent":
+        return
+    settings = notification_settings(store, env)
+    alert_channels = _alert_channels(settings)
+    if not alert_channels:
+        _record_ledger(store, key, "skipped", detail="未配置告警渠道")
+        return
+    label = f"{READ_THRESHOLD_HOURS:g} 小时"
+    if valid_at:
+        reason = f"read 心跳已超过 {label}（最后心跳：{read_date}）"
+    else:
+        reason = "read 心跳记录缺失或损坏"
+    title, message = notify.render_failure(
+        "调度停摆",
+        reason,
+        "请检查 read workflow 是否连续失败，以及账户是否需要重新扫码",
+        subject="阅读停摆提醒",
+    )
+    deliveries = notify.dispatch(settings, title, message, channels=alert_channels)
+    accepted = bool(deliveries) and all(delivery.ok for delivery in deliveries)
+    detail = "; ".join(scrub(delivery.detail) for delivery in deliveries if not delivery.ok)
+    _record_ledger(store, key, "sent" if accepted else "failed", detail=detail)
+    if not accepted:
+        log.warning("阅读停摆提醒发送失败：%s", detail)
 
 
 def cmd_plan(store: StateStore, env: Mapping[str, str]) -> int:
-    allowed = not schedule_gate(store, "read", automatic=env.get("GITHUB_EVENT_NAME") != "workflow_dispatch")
-    accounts = load_accounts(store, env) if allowed else []
-    apply_env_overrides(accounts, env)
-    selected = [item.strip() for item in (_env(env, "WXREAD_ACCOUNT_IDS") or "").split(",") if item.strip()]
-    if selected:
-        accounts = [account for account in accounts if account.id in selected]
+    automatic = env.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+    allowed = not schedule_gate(store, "read", automatic=automatic)
+    accounts: list[Account] = []
+    errors: list[str] = []
+    if allowed:
+        accounts, errors = load_accounts_result(store, env)
+        apply_env_overrides(accounts, env)
+        selected = [item.strip() for item in (_env(env, "WXREAD_ACCOUNT_IDS") or "").split(",") if item.strip()]
+        if selected:
+            accounts = [account for account in accounts if account.id in selected]
     pace, deadline = read_options(env)
     matrix = read_matrix(accounts, pace, deadline)
-    text = json.dumps(matrix, separators=(",", ":"))
+    config_corrupt = bool(errors) and not accounts
+    # 工作流契约：没有可运行的账户（空库或全部损坏）时 allowed=false；
+    # “全部损坏”与“空账户”靠 config_corrupt 区分，两者 planned_ids 都是 []。
+    allowed = allowed and bool(accounts)
+    planned: list[str] = [] if not allowed or config_corrupt else _planned_ids(env, accounts)
+    deadline_utc = ""
+    if allowed and not config_corrupt and planned and automatic and _env(env, "GITHUB_RUN_ID"):
+        shards = _shards(accounts, pace, deadline)
+        created = _run_created_at(store, env)
+        if shards and created is not None:
+            # 分片最多 3 路并行：按“最慢的一片”起算，不按全账户预算总和膨胀
+            budget = max(seconds for _, seconds in shards)
+            deadline_utc = datetime.fromtimestamp(created + budget + 1800, timezone.utc).isoformat().replace("+00:00", "Z")
+    payload = {
+        "matrix": matrix,
+        "count": len(matrix["include"]),
+        "allowed": allowed,
+        "planned_ids": planned,
+        "deadline_utc": deadline_utc,
+        "config_corrupt": config_corrupt,
+    }
+    text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     if env.get("GITHUB_OUTPUT"):
         with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            output.write(f"matrix={text}\ncount={len(matrix['include'])}\nallowed={str(allowed).lower()}\n")
+            output.write(
+                f"matrix={json.dumps(matrix, separators=(',', ':'), ensure_ascii=False)}\n"
+                f"count={len(matrix['include'])}\n"
+                f"allowed={str(allowed).lower()}\n"
+                f"planned_ids={json.dumps(planned, ensure_ascii=False)}\n"
+                f"deadline_utc={deadline_utc}\n"
+                f"config_corrupt={str(config_corrupt).lower()}\n"
+            )
     print(text, flush=True)
     return EXIT_OK
 
 
 def cmd_report(store: StateStore, env: Mapping[str, str]) -> int:
-    from . import notify
+    """批末日报：用 WXREAD_PLANNED_IDS 确定计划集合，按 batch 内 progress 区分未运行/中断。"""
     batch_id = str(_env(env, "WXREAD_BATCH_ID") or _env(env, "GITHUB_RUN_ID") or "")
-    accounts = load_accounts(store, env)
+    accounts, _errors = load_accounts_result(store, env)
     selected = [item.strip() for item in (_env(env, "WXREAD_ACCOUNT_IDS") or "").split(",") if item.strip()]
     if selected:
         accounts = [account for account in accounts if account.id in selected]
+    planned = _planned_ids(env, accounts)
     records = [record for record in store.recent_runs(limit=200) if record.get("batch_id") == batch_id]
     known = {record.get("run_id") for record in records}
+    report_accounts: list[Mapping] = []
     for account in accounts:
+        if planned and account.id not in planned:
+            continue
+        data = account.to_dict()
         progress = account.extra.get("progress") or {}
         if progress.get("batch_id") == batch_id and progress.get("run_id") not in known:
-            records.append({**progress, "account_id": account.id, "label": account.label, "level": "L2", "reason": "workflow_interrupted", "exit_code": 2})
-    title, message = notify.render_daily_report(records, [account.to_dict() for account in accounts])
-    settings = notification_settings(store, env)
-    notifications = settings.get("notifications") or {}
-    if not notifications.get("enabled") or "feishu" not in notifications.get("channels", []):
-        log.info("飞书摘要未启用，跳过本批发送")
-        return EXIT_OK
-    deliveries = notify.dispatch(settings, title, message, channels=["feishu"])
-    for delivery in deliveries:
-        if not delivery.ok:
-            log.warning("飞书摘要发送失败：%s", scrub(delivery.detail))
-    accepted = bool(deliveries) and all(delivery.ok for delivery in deliveries)
-    print(f"::notice::feishu summary accepted={str(accepted).lower()} records={len(records)}", flush=True)
-    return EXIT_OK if accepted else EXIT_ALL_FAILED
+            interrupted = bool(progress.get("read_count"))
+            records.append(
+                {
+                    **progress,
+                    "account_id": account.id,
+                    "label": account.label,
+                    "level": "L2",
+                    "reason": "interrupted_timeout" if interrupted else "not_run",
+                    "exit_code": 2 if interrupted else 0,
+                }
+            )
+        elif progress.get("batch_id") != batch_id:
+            extra = dict(data.get("extra") or {})
+            extra.pop("progress", None)
+            data["extra"] = extra
+        report_accounts.append(data)
+    outcome = _send_daily_summary(store, env, records, report_accounts)
+    print(f"::notice::feishu summary status={outcome} records={len(records)}", flush=True)
+    return EXIT_ALL_FAILED if outcome == "failed" else EXIT_OK
 
 
 def cmd_read(store: StateStore, env: Mapping[str, str], transport_factory=None, sleep=None) -> int:
@@ -306,20 +545,31 @@ def cmd_read(store: StateStore, env: Mapping[str, str], transport_factory=None, 
         log.info("跳过本次阅读：%s", blocked)
         print(f"::notice::read skipped: {blocked}", flush=True)
         return EXIT_OK
-    accounts = load_accounts(store, env)
+    accounts, errors = load_accounts_result(store, env)
     apply_env_overrides(accounts, env)
     selected = [item.strip() for item in (_env(env, "WXREAD_ACCOUNT_IDS") or "").split(",") if item.strip()]
     if selected:
         accounts = [account for account in accounts if account.id in selected]
     if not accounts:
-        log.error("没有任何账户：先在控制台扫码绑定")
+        if errors:
+            log.error("全部 %d 个账户数据损坏，本次阅读中止：%s", len(errors), "; ".join(errors[:3]))
+            print(f"::error title=账户数据损坏::全部 {len(errors)} 个账户数据损坏，请在控制台重新扫码绑定", flush=True)
+        else:
+            log.error("没有任何账户：先在控制台扫码绑定")
+            print("::error title=没有账户::没有任何账户，请先在控制台扫码绑定", flush=True)
         return EXIT_CONFIG
     pace, deadline = read_options(env)
+    try:
+        batch_deadline = parse_batch_deadline(_env(env, "WXREAD_BATCH_DEADLINE_UTC"))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    _safe_heartbeat(store, env, "read")
     runner = JobRunner(
         store,
         transport_factory=transport_factory,
         pace=pace,
         deadline=deadline,
+        batch_deadline=batch_deadline,
         on_event=_print_event,
         batch_id=str(_env(env, "WXREAD_BATCH_ID") or _env(env, "GITHUB_RUN_ID") or ""),
         existing_only=True,
@@ -335,6 +585,7 @@ def cmd_read(store: StateStore, env: Mapping[str, str], transport_factory=None, 
     finally:
         for signum, handler in previous_handlers.items():
             signal.signal(signum, handler)
+        _safe_heartbeat(store, env, "read")
     total = sum(int(record.get("read_count", 0)) for record in records)
     failed = [record for record in records if int(record.get("exit_code", 0)) not in (0, 2)]
     state_errors = [record for record in records if int(record.get("exit_code", 0)) == EXIT_STATE]
@@ -342,25 +593,23 @@ def cmd_read(store: StateStore, env: Mapping[str, str], transport_factory=None, 
     print(f"::notice::session done reads={total} accounts={len(records)} failed={len(failed)} since={started}", flush=True)
     alerts = [record for record in records if record.get("level") in {"L2", "L3"} and record.get("reason") != "cancelled"]
     if records or alerts:
-        from . import notify
         try:
             settings = notification_settings(store, env)
             channels = list((settings.get("notifications") or {}).get("channels") or [])
             if "feishu" in channels and _env(env, "WXREAD_REPORT_MODE") != "defer":
-                title, message = notify.render_daily_report(records, [account.to_dict() for account in accounts])
-                for delivery in notify.dispatch(settings, title, message, channels=["feishu"]):
-                    if not delivery.ok:
-                        log.warning("飞书摘要发送失败：%s", scrub(delivery.detail))
-            alert_channels = [channel for channel in channels if channel != "feishu"]
+                _send_daily_summary(store, env, records, [account.to_dict() for account in accounts])
+            alert_channels = _alert_channels(settings)
             for record in alerts:
                 if not alert_channels:
                     continue
+                from . import notify
+
                 title, message = notify.render_read_alert(record)
                 for delivery in notify.dispatch(settings, title, message, channels=alert_channels):
                     if not delivery.ok:
                         log.warning("通知 %s 发送失败：%s", delivery.channel, scrub(delivery.detail))
-        except StateError as exc:
-            log.warning("通知设置读取失败：%s", scrub(str(exc)))
+        except Exception as exc:  # 通知失败不得吞掉阅读结果和退出码
+            log.warning("通知发送失败（不影响阅读结果）：%s", scrub(str(exc)))
     if state_errors:
         return EXIT_STATE
     if records and len(failed) == len(records):
@@ -378,16 +627,23 @@ def cmd_warm(store: StateStore, env: Mapping[str, str], transport_factory=None, 
         log.info("跳过本次保活：%s", blocked)
         print(f"::notice::warm skipped: {blocked}", flush=True)
         return EXIT_OK
-    accounts = load_accounts(store, env)
+    accounts, errors = load_accounts_result(store, env)
     if not accounts:
-        log.error("没有任何账户，先在控制台扫码绑定")
+        if errors:
+            log.error("全部 %d 个账户数据损坏，本次保活中止：%s", len(errors), "; ".join(errors[:3]))
+            print(f"::error title=账户数据损坏::全部 {len(errors)} 个账户数据损坏，请在控制台重新扫码绑定", flush=True)
+        else:
+            log.error("没有任何账户，先在控制台扫码绑定")
+            print("::error title=没有账户::没有任何账户，请先在控制台扫码绑定", flush=True)
         return EXIT_CONFIG
+    _safe_heartbeat(store, env, "warm")
     summary = warm_mod.warm_all(
         store,
         transport_factory=transport_factory or RequestsTransport,
         now_iso=now_iso or utcnow_iso,
         accounts=accounts,
     )
+    _safe_heartbeat(store, env, "warm")
     text = warm_mod.render_summary(summary)
     log.info(text.replace("\n", " / "))
     print(f"::notice::warm done ok={summary.warmed} failed={summary.failed} skipped={summary.skipped}", flush=True)
@@ -396,6 +652,11 @@ def cmd_warm(store: StateStore, env: Mapping[str, str], transport_factory=None, 
             level = "warning" if result.warning else "error"
             title = "wxread 保活预警" if result.warning else "wxread 保活失败"
             print(f"::{level} title={title}::{result.label or result.account_id} {result.note}", flush=True)
+    # read 停摆检查：只有 read 缺失/超26小时且有启用账户才发一条异常提醒；warm 过期只展示
+    try:
+        _read_stall_alert(store, env, accounts)
+    except Exception as exc:  # 告警失败不影响保活结果
+        log.warning("停摆检查失败：%s", scrub(str(exc)))
     pending = [result for result in summary.results if result.notify]
     if pending:
         from . import notify
@@ -429,6 +690,40 @@ def cmd_warm(store: StateStore, env: Mapping[str, str], transport_factory=None, 
     if any(result.reason == warm_mod.WARM_REASON_STATE for result in summary.results):
         return EXIT_STATE
     return EXIT_ALL_FAILED if summary.failed and not summary.warmed else EXIT_OK
+
+
+def cmd_heartbeat(store: StateStore, env: Mapping[str, str]) -> int:
+    """独立调度心跳：只写 scheduler 心跳 + 检查 read 停摆，不跑 read/warm、不碰账户正文。"""
+    run_id = _env(env, "GITHUB_RUN_ID") or ""
+    batch_id = str(_env(env, "WXREAD_BATCH_ID") or run_id)
+    health = None
+    try:
+        health = store.load_health()
+    except StateError as exc:
+        log.warning("读取 health 失败，按缺失处理：%s", scrub(str(exc)))
+    scheduler = (health or {}).get("scheduler")
+    last = scheduler.get("at") if isinstance(scheduler, dict) else None
+    if isinstance(last, str) and last.strip():
+        try:
+            moment = datetime.fromisoformat(last.replace("Z", "+00:00"))
+        except ValueError:
+            moment = None
+        if moment is not None:
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - moment).total_seconds() < HEARTBEAT_MIN_INTERVAL:
+                log.info("scheduler 心跳距上次写入不足 %d 秒，跳过", HEARTBEAT_MIN_INTERVAL)
+                return EXIT_OK
+    store.save_heartbeat("scheduler", run_id=run_id, source="github-actions", batch_id=batch_id)
+    log.info("scheduler 心跳已写入 run=%s", run_id or "(无)")
+    print(f"::notice::heartbeat scheduler written run={run_id or '(none)'}", flush=True)
+    # read 停摆检查：失败只记日志，不影响心跳命令退出码
+    try:
+        accounts, _errors = load_accounts_result(store, env)
+        _read_stall_alert(store, env, accounts)
+    except Exception as exc:
+        log.warning("read 停摆检查失败：%s", scrub(str(exc)))
+    return EXIT_OK
 
 
 def qr_frame_path(session: str, seq: int, fingerprint: str) -> str:
@@ -561,7 +856,7 @@ def cmd_control(store: StateStore, env: Mapping[str, str], *, qr_page_factory=No
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="wxread.worker")
-    parser.add_argument("command", choices=("read", "warm", "migrate", "control", "plan", "report"))
+    parser.add_argument("command", choices=("read", "warm", "migrate", "control", "plan", "report", "heartbeat"))
     parser.add_argument("--verbose", action="store_true")
     return parser
 
@@ -589,6 +884,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             return cmd_report(store, env)
         if args.command == "control":
             return cmd_control(store, env)
+        if args.command == "heartbeat":
+            return cmd_heartbeat(store, env)
         return cmd_warm(store, env)
     except (ConfigError, StateError) as exc:
         log.error("执行失败：%s", scrub(str(exc)))

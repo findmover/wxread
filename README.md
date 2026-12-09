@@ -1,6 +1,6 @@
 # wxread · 微信读书自动阅读
 
-GitHub Actions 每天北京时间 **01:07** 阅读，每小时续期；GitHub Pages 提供控制台。首次配置并扫码后可以关闭浏览器和本机，阅读结束通过飞书发送每日摘要。
+GitHub Actions 每天北京时间 **01:07** 阅读，每小时续期，并有每 15 分钟的独立调度心跳用于发现漏跑；GitHub Pages 提供控制台。首次配置并扫码后可以关闭浏览器和本机，阅读结束通过飞书发送每日摘要。
 
 - **无需 cURL**：微信扫码确认后自动进入正文并获取已验证的阅读参数；已有登录态支持自动重新取参。
 - **每日飞书摘要**：成功和未完成都汇总，多账户分片结束后发送一次；支持机器人签名。邮件、PushPlus、Telegram 可作异常提醒。
@@ -40,7 +40,7 @@ git diff --check
 | --- | --- |
 | wxread/ | 协议、账户、加密状态、控制、作业、通知与 worker |
 | web/ | 原生 HTML/CSS/ES module 控制台，无构建 |
-| .github/workflows/ | read、warm、control、tests、pages |
+| .github/workflows/ | read、warm、heartbeat、control、tests、pages |
 | docs/ | 使用、维护、架构、视觉、历史方案与验收资料 |
 | tests/ | Python 回归、Node 加密互通/配置/统计回归 |
 | requirements*.txt | 固定运行、浏览器和开发依赖 |

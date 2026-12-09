@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 from wxread import warm
 from wxread.accounts import Account
 from wxread.reader import RenewalFailed, TransportError
@@ -140,3 +142,42 @@ def test_legacy_warm_network_failure_can_recover(store):
     summary = warm.warm_all(store, transport_factory=FakeTransport, now_iso=lambda: "2026-11-24T01:00:00Z")
     assert summary.warmed == 1
     assert store.load_account(account.id)["status"] == "ok"
+
+
+def test_read_stall_silent_when_read_never_recorded(store, monkeypatch):
+    from wxread import notify, worker
+
+    store.save_account(make_account())
+    store.save_settings({"notifications": {"enabled": True, "channels": ["email"], "email": {}}})
+    sent = []
+    monkeypatch.setattr(
+        notify, "send", lambda channel, cfg, title, text: sent.append((title, text)) or notify.NotifyResult(channel, True)
+    )
+    worker.cmd_warm(store, {}, transport_factory=FakeTransport)
+    worker.cmd_warm(store, {}, transport_factory=FakeTransport)
+    # 首次启用、从未记录过 read 心跳：只记 warm 心跳与健康状态，不造 read_stall 告警或 ledger key
+    assert sent == []
+    ledger = store.load_notification_ledger() or {}
+    assert not any("read_stall" in key for key in ledger.get("entries", {}))
+    assert (store.load_health() or {}).get("warm") is not None
+
+
+def test_read_stall_alerts_once_when_read_is_stale(store, monkeypatch):
+    from wxread import notify, worker
+
+    store.save_account(make_account())
+    store.save_settings({"notifications": {"enabled": True, "channels": ["email"], "email": {}}})
+    old = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat()
+    store.save_heartbeat("read", at=old, batch_id="b1", run_id="r1")
+    sent = []
+    monkeypatch.setattr(
+        notify, "send", lambda channel, cfg, title, text: sent.append((title, text)) or notify.NotifyResult(channel, True)
+    )
+    worker.cmd_warm(store, {}, transport_factory=FakeTransport)
+    worker.cmd_warm(store, {}, transport_factory=FakeTransport)
+    # read 心跳超 26 小时：当天只发一条（ledger sent 去重），文案带最后心跳日期
+    assert len(sent) == 1
+    assert "调度停摆" in sent[0][0]
+    assert "26 小时" in sent[0][1] and old[:10] in sent[0][1]
+    entry = store.notification_status(f"daily:{old[:10]}:read_stall")
+    assert entry and entry["status"] == "sent"

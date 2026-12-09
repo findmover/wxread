@@ -7,7 +7,7 @@ import { explain, brief, UiError } from "./errors.js?v=6";
 const $ = id => document.getElementById(id);
 const state = {
   cfg: gh.readConfig(), key: null, publicKey: null, keyVersion: 1,
-  accounts: [], runs: [], settings: {}, status: "idle", epoch: 0,
+  accounts: [], runs: [], settings: {}, health: null, status: "idle", epoch: 0,
   controller: null, refreshTimer: null, refreshing: false, syncedAt: 0, revision: null,
   cache: new Map(), sessions: new Map(), tracks: new Map(),
   accountActions: new Set(),
@@ -134,6 +134,7 @@ function forget() {
   state.accounts = [];
   state.runs = [];
   state.settings = {};
+  state.health = null;
   state.status = "idle";
   state.syncedAt = 0;
   state.revision = null;
@@ -187,6 +188,7 @@ async function connect(restoring = false) {
   state.accounts = [];
   state.runs = [];
   state.settings = {};
+  state.health = null;
   state.revision = null;
   state.status = "connecting";
   clearFormError();
@@ -301,6 +303,15 @@ async function loadRuns(cfg, key) {
   const parts = await Promise.all(months.map(month => encryptedFile(cfg, key, "runs/" + month + ".enc.json")));
   return vm.sortRuns(parts.flatMap(part => Array.isArray(part?.runs) ? part.runs : []));
 }
+async function loadHealth(cfg, key) {
+  try {
+    return await encryptedFile(cfg, key, "health.enc.json");
+  } catch (error) {
+    if (error.name === "AbortError") throw error;
+    return null;
+  }
+}
+
 async function refreshAll(force = false) {
   if (!state.key || !state.cfg.token || state.refreshing) return;
   const epoch = state.epoch, cfg = state.cfg, key = state.key;
@@ -314,14 +325,15 @@ async function refreshAll(force = false) {
       updateConnection();
       return;
     }
-    const [accounts, runs, settings] = await Promise.all([
-      loadAccounts(cfg, key), loadRuns(cfg, key), encryptedFile(cfg, key, "settings.enc.json"),
+    const [accounts, runs, settings, health] = await Promise.all([
+      loadAccounts(cfg, key), loadRuns(cfg, key), encryptedFile(cfg, key, "settings.enc.json"), loadHealth(cfg, key),
     ]);
     check(epoch);
     if (accounts.length && accounts.every(account => account.status === "bad")) throw new Error("账户无法解密，检查状态密钥和密钥版本。");
     state.accounts = accounts;
     state.runs = runs;
     state.settings = settings || {};
+    state.health = health || null;
     state.syncedAt = Date.now();
     state.revision = revision;
     if (state.status !== "error") state.status = "connected";
@@ -503,6 +515,24 @@ function renderAll() {
     putText($("btn-alert-action"), data.needsLogin.includes(problem) ? "重新绑定" : "自动获取");
   }
   const schedule = state.settings.schedule || {};
+  const scheduler = vm.schedulerStatus(state.health, schedule);
+  const hasEnabledAccount = connected && state.accounts.some(account => account.enabled !== false);
+  const schedulerText = !connected ? "未连接"
+    : !hasEnabledAccount && scheduler.state === "unknown" ? "未配置"
+      : scheduler.state === "off" ? "已关闭"
+        : scheduler.readStale ? "阅读心跳超过 26 小时"
+          : scheduler.schedulerStale ? "调度心跳超过 45 分钟"
+            : scheduler.state === "unknown" ? "暂无有效心跳" : "正常";
+  $("plan-scheduler").textContent = schedulerText;
+  $("plan-scheduler").dataset.state = scheduler.state;
+  $("plan-scheduler").classList.toggle("warning", connected && hasEnabledAccount && (scheduler.state === "stale" || scheduler.state === "unknown"));
+  $("plan-heartbeat").textContent = !connected ? "连接后读取状态分支心跳"
+    : !hasEnabledAccount ? "当前没有启用账户，read 心跳可能为空"
+      : scheduler.state === "off" ? "自动计划已关闭，不检查阅读心跳"
+        : scheduler.readStale ? `阅读 ${vm.minutes(data.readCount)} 分钟 · 上次阅读 ${relativeTime(scheduler.lastReadAt)}`
+          : scheduler.schedulerStale ? `调度心跳已 ${relativeTime(scheduler.lastSchedulerAt)}，请检查 heartbeat Actions`
+            : scheduler.state === "unknown" ? "尚无可用阅读或调度心跳，GitHub 可能漏跑"
+              : `调度 ${relativeTime(scheduler.lastSchedulerAt)} · 阅读 ${vm.minutes(data.readCount)} 分钟 · ${relativeTime(scheduler.lastReadAt)}`;
   putText($("plan-warm"), schedule.warm_hours === 0 || schedule.enabled === false ? "已关闭" : "每小时");
   const nowClock = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(Date.now());
   putText($("plan-next"), schedule.enabled === false ? "已暂停" : (nowClock < "01:07" ? "今天" : "明天") + " 01:07");

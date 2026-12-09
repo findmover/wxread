@@ -61,6 +61,57 @@ export function sortRuns(runs) {
   return [...runs].sort((left, right) => (Date.parse(runTime(right)) || 0) - (Date.parse(runTime(left)) || 0));
 }
 
+const READ_STALE_HOURS = 26;
+const SCHEDULER_STALE_HOURS = 0.75;  // 15 分钟心跳连丢三次即视为调度层可疑
+
+const schedulerTimestamp = (value, now) => {
+  if (value === null || value === undefined || value === "") return null;
+  const time = typeof value === "number" ? value : Date.parse(value);
+  return Number.isFinite(time) && time <= now ? time : null;
+};
+const schedulerText = (value, time) => time === null ? null : (typeof value === "string" ? value : new Date(time).toISOString());
+const ageHours = (time, now) => time === null ? null : (now - time) / 3600000;
+
+export function schedulerStatus(heartbeat, schedule, now = Date.now()) {
+  const currentTime = typeof now === "number" ? now : Date.parse(now);
+  if (!Number.isFinite(currentTime)) return { state: "unknown", ageHours: null, lastReadAt: null, lastSchedulerAt: null };
+  const source = heartbeat || {};
+  const readEntry = source.read && typeof source.read === "object" ? source.read : null;
+  const warmEntry = source.warm && typeof source.warm === "object" ? source.warm : null;
+  const schedulerEntry = source.scheduler && typeof source.scheduler === "object" ? source.scheduler : null;
+  const readValue = readEntry?.at ?? source.lastReadAt ?? source.read_at;
+  const warmValue = warmEntry?.at ?? source.lastWarmAt ?? source.warm_at;
+  const schedulerValue = schedulerEntry?.at ?? source.lastSchedulerAt ?? source.scheduler_at;
+  const readTime = schedulerTimestamp(readValue, currentTime);
+  const warmTime = schedulerTimestamp(warmValue, currentTime);
+  const schedulerTime = schedulerTimestamp(schedulerValue, currentTime);
+  const readAge = ageHours(readTime, currentTime);
+  const schedulerAge = ageHours(schedulerTime, currentTime);
+  const readStale = readAge !== null && readAge > READ_STALE_HOURS;
+  const schedulerStale = schedulerAge !== null && schedulerAge > SCHEDULER_STALE_HOURS;
+  const lastReadAt = schedulerText(readValue, readTime);
+  const lastWarmAt = schedulerText(warmValue, warmTime);
+  const lastSchedulerAt = schedulerText(schedulerValue, schedulerTime);
+  if (schedule?.enabled === false) {
+    return { state: "off", ageHours: null, readAgeHours: null, schedulerAgeHours: null, readStale: false, schedulerStale: false, lastReadAt, lastWarmAt, lastSchedulerAt, warmAgeHours: null };
+  }
+  if (readTime === null || schedulerTime === null) {
+    return { state: "unknown", ageHours: null, readAgeHours: readAge, schedulerAgeHours: schedulerAge, readStale, schedulerStale, lastReadAt, lastWarmAt, lastSchedulerAt, warmAgeHours: warmTime === null ? null : ageHours(warmTime, currentTime) };
+  }
+  return {
+    state: readStale || schedulerStale ? "stale" : "ok",
+    ageHours: readAge,
+    readAgeHours: readAge,
+    schedulerAgeHours: schedulerAge,
+    readStale,
+    schedulerStale,
+    lastReadAt,
+    lastWarmAt,
+    lastSchedulerAt,
+    warmAgeHours: ageHours(warmTime, currentTime),
+  };
+}
+
 export function payloadReady(account) {
   const payload = account.read_payload || {};
   return ["appId", "ps", "pc", "b", "c"].every(key => Boolean(payload[key]));

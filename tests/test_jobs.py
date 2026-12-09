@@ -166,7 +166,8 @@ def test_interrupt_saves_progress_and_reraises():
         JobRunner(store, transport_factory=lambda: transport, pace=0).run([account])
     assert store.load_account(account.id)["cookies"]["wr_skey"] == "rotated"
     record = store.recent_runs()[0]
-    assert record["read_count"] == 1 and record["reason"] == "cancelled"
+    # 裸 KeyboardInterrupt（没装信号处理、也没收到取消指令）记 interrupted，不算用户取消
+    assert record["read_count"] == 1 and record["reason"] == "interrupted"
 
 
 def test_running_account_does_not_overwrite_a_concurrent_edit():
@@ -210,15 +211,20 @@ def test_rebinding_during_a_run_preserves_the_new_login():
     account = account_from_curl(CURL_SAMPLE)
     account.target_count = 2
     store.save_account(account)
+    calls = []
 
     class RebindingTransport(FakeTransport):
         def post(self, *args):
+            calls.append(1)
             control.handle_import(control.ControlContext(store), {"curl": CURL_SAMPLE.replace("wr_skey=abcdefghij", "wr_skey=rebound-session")})
             return TransportResponse(200, {"succ": 1, "synckey": "sync"}, {"wr_skey": "old-session-rotation"})
 
     record = JobRunner(store, transport_factory=RebindingTransport, pace=0).run([account])[0]
     assert store.load_account(account.id)["cookies"]["wr_skey"] == "rebound-session"
-    assert record["read_count"] == 1 and record["reason"] == "cancelled"
+    # 首次响应里并发重绑后，第二次请求前必须停：只发了一次请求，记 superseded 而非 cancelled
+    assert len(calls) == 1
+    assert record["read_count"] == 1 and record["reason"] == "superseded"
+    assert store.load_account(account.id)["progress"]["status"] == "superseded"
 
 
 def test_one_corrupt_account_does_not_prevent_loading_the_others():
