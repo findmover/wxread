@@ -1,3 +1,4 @@
 -r requirements.txt
 pytest==9.0.3
 pyflakes==4.1.0
+PyYAML==6.0.3
