@@ -47,6 +47,9 @@ def seed():
         moment = now - timedelta(days=days, minutes=23)
         store.append_run({"run_id": aid + "extra", "account_id": aid, "label": "测试账户" if aid == "0003" else "我", "started_at": iso(moment), "finished_at": iso(moment + timedelta(minutes=20)), "read_count": 40, "target_count": 40, "exit_code": 0, "level": "L0", "reason": "ok"})
     store.save_settings({"schedule": {"enabled": True, "daily": "01:07", "warm_hours": 6}, "notifications": {"enabled": True, "channels": ["feishu", "pushplus"], "feishu": {"webhook": "fixture-only"}, "pushplus": {"token": "fixture-only"}}})
+    store.save_heartbeat("scheduler", at=iso(now - timedelta(minutes=5)), run_id="fixture-scheduler", source="github-actions")
+    store.save_heartbeat("read", at=iso(now - timedelta(days=2)), batch_id="fixture-stale", run_id="fixture-read")
+    store.save_heartbeat("warm", at=iso(now - timedelta(minutes=20)), run_id="fixture-warm")
 
 seed()
 

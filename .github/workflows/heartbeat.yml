@@ -1,0 +1,35 @@
+name: scheduler-heartbeat
+run-name: "heartbeat ${{ github.run_id }}"
+
+# 与 read/warm 分开调度；只记录调度层是否仍能启动，不访问微信接口。
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: wxread-scheduler-heartbeat
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  WXREAD_STATE_KEY: ${{ secrets.WXREAD_STATE_KEY }}
+  WXREAD_STATE_BRANCH: ${{ vars.WXREAD_STATE_BRANCH || 'wxread-state' }}
+
+jobs:
+  heartbeat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: 记录调度心跳
+        run: python -m wxread.worker heartbeat

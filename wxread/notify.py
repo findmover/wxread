@@ -61,52 +61,135 @@ def render_run_report(records: list[Mapping]) -> tuple[str, str]:
 
 
 def render_daily_report(records: list[Mapping], accounts: list[Mapping]) -> tuple[str, str]:
+    """日报：按账户给出 完成/已停止/未运行/中断/参数损坏/结果保存失败/需要重新扫码/未完成。
+
+    状态保存失败（state_error）不计入完成；计划账户没有 run 记录时按 batch 内
+    progress 区分未运行与中断；计划集合之外的账户不进入日报。
+    """
     by_account: dict[str, Mapping] = {}
     for record in sorted(records, key=lambda item: str(item.get("started_at") or item.get("updated_at") or "")):
         by_account[str(record.get("account_id"))] = record
     enabled = [account for account in accounts if account.get("enabled", True)]
     completed = 0
+    interrupted = 0
+    not_run = 0
     total_reads = sum(int(record.get("read_count") or 0) for record in records)
     lines = []
     for account in enabled:
-        record = by_account.get(str(account.get("id")), {})
+        account_id = str(account.get("id"))
+        record = by_account.get(account_id, {})
         count = int(record.get("read_count") or 0)
         target = int(record.get("target_count") or account.get("target_count") or 40)
-        ok = bool(record) and count >= target and int(record.get("exit_code", 0)) == 0
+        ok = bool(record) and count >= target and int(record.get("exit_code", 0)) == 0 and not record.get("state_error")
         completed += int(ok)
+        reason = str(record.get("reason") or "")
         status = "完成" if ok else "需要重新扫码" if account.get("status") == "needs_login" else "未完成"
-        if record.get("reason") == "cancelled":
-            status = "已停止"
-        if record.get("state_error"):
+        if not ok and record.get("state_error"):
             status = "结果保存失败"
+        elif not ok and account.get("status") == "needs_login":
+            status = "需要重新扫码"
+        elif not ok and reason in {"cancelled", "superseded", "disabled", "interrupted"}:
+            status = "已停止" if reason == "cancelled" else "中断"
+            interrupted += 1
+        elif not ok and reason in {"payload_invalid", "no_synckey"}:
+            status = "参数损坏"
+        elif not ok and reason in {"late_start", "deadline"}:
+            status = "未运行"
+            not_run += 1
+        elif not record:
+            progress = (account.get("extra") or {}).get("progress") or {}
+            if progress.get("read_count"):
+                status = "中断"
+                interrupted += 1
+            else:
+                status = "未运行"
+                not_run += 1
         lines.append(f"{account.get('label') or account.get('id')}：{count / 2:g} / {target / 2:g} 分，{status}")
-    title = f"{DEFAULT_SUBJECT_PREFIX} 今日阅读 {completed}/{len(enabled)} 账户完成，{total_reads / 2:g} 分钟"
+    tail = f"，{interrupted} 中断，{not_run} 未运行" if interrupted or not_run else ""
+    title = f"{DEFAULT_SUBJECT_PREFIX} 今日阅读 {completed}/{len(enabled)} 账户完成，{total_reads / 2:g} 分钟{tail}"
     return scrub(title), scrub("\n".join(lines) or "没有可运行账户，打开控制台扫码绑定。")
+
+
+ALHAITHAM_MEME_LINK = "https://www.miyoushe.com/ys/article/61444429"
+ALHAITHAM_LINES = {
+    "rebind": "麻烦事。",
+    "params": "失策。",
+    "changed": "计划有变。",
+    "state": "预期之外…",
+    "stall": "一旦秩序被破坏，其后果会迅速蔓延。",
+    "warm": "我需要多花点时间。",
+    "fallback": "比起辞藻的包装，我更喜欢用事实说话。",
+}
+
+
+def _alhaitham_line(subject: str, reason: str = "", *, state_error: bool = False) -> str:
+    if subject == "阅读停摆提醒":
+        return ALHAITHAM_LINES["stall"]
+    if subject.startswith("保活"):
+        return ALHAITHAM_LINES["warm"]
+    if state_error or subject == "阅读结果保存失败":
+        return ALHAITHAM_LINES["state"]
+    if reason in {"cancelled", "superseded", "disabled", "interrupted", "interrupted_timeout", "deadline", "late_start"}:
+        return ALHAITHAM_LINES["changed"]
+    if reason in {"payload_invalid", "no_synckey"}:
+        return ALHAITHAM_LINES["params"]
+    if subject in {"需要重新扫码", "阅读失败", "自动取参需重试"}:
+        return ALHAITHAM_LINES["rebind"]
+    return ALHAITHAM_LINES["fallback"]
+
+
+def _alhaitham_hint(subject: str, reason: str) -> str:
+    if reason in {"payload_invalid", "no_synckey"}:
+        return "打开控制台，重新自动获取阅读参数后再试。"
+    if subject == "阅读停摆提醒":
+        return "检查 read / warm workflow 是否连续失败，以及账户是否需要重新扫码。"
+    if reason in {"cancelled", "superseded", "disabled", "interrupted", "interrupted_timeout", "deadline", "late_start"}:
+        return "本批已停止或被替换；下一次计划会重新尝试，无需重复扫码。"
+    return "查看 read workflow 日志；若提示登录失效，请在控制台重新扫码。"
 
 
 def render_failure(account_label: str, reason: str, hint: str = "", subject: str = "需要重新扫码") -> tuple[str, str]:
     title = f"{DEFAULT_SUBJECT_PREFIX} {subject}：{account_label}"
-    text = f"账户：{account_label}\n原因：{reason}"
+    lines = [f"账户：{account_label}", f"原因：{reason or '未提供'}"]
     if hint:
-        text += f"\n建议：{hint}"
-    text = scrub(text)
-    return title, text
+        lines.append(f"建议：{hint}")
+    else:
+        lines.append(f"建议：{_alhaitham_hint(subject, reason)}")
+    lines.append(f"——艾尔海森：{_alhaitham_line(subject, reason)}")
+    lines.append(f"Q版表情包：{ALHAITHAM_MEME_LINK}")
+    return scrub(title), scrub("\n".join(lines))
 
 
 def render_read_alert(record: Mapping) -> tuple[str, str]:
     label = str(record.get("label") or record.get("account_id") or "账户")
     reason = str(record.get("reason") or "")
-    if record.get("level") == "L3":
-        if reason in {"payload_invalid", "no_synckey"}:
-            return f"{DEFAULT_SUBJECT_PREFIX} 自动取参需重试：{label}", scrub(f"{label} 的阅读参数需要更新，控制台可重新自动获取。")
-        return render_failure(label, reason, "重新扫码后恢复每日阅读")
     count = int(record.get("read_count") or 0)
     target = int(record.get("target_count") or 0)
     recovered = count >= target and int(record.get("exit_code", 0)) == 0
-    status = "阅读已恢复" if recovered else "阅读未完成"
-    if record.get("state_error"):
-        status = "阅读结果保存失败"
-    return f"{DEFAULT_SUBJECT_PREFIX} {status}：{label}", scrub(f"{label}：{count}/{target} 次，原因 {reason}")
+    if record.get("level") == "L3" and reason in {"payload_invalid", "no_synckey"}:
+        status, subject = "自动取参需重试", "自动取参需重试"
+    elif record.get("level") == "L3":
+        status, subject = "需要重新扫码", "需要重新扫码"
+    elif record.get("state_error"):
+        status, subject = "阅读结果保存失败", "阅读失败"
+    elif reason in {"payload_invalid", "no_synckey"}:
+        status, subject = "参数损坏", "阅读失败"
+    elif reason in {"cancelled", "superseded", "disabled", "interrupted", "interrupted_timeout", "deadline", "late_start"}:
+        status, subject = "阅读已停止", "阅读失败"
+    elif recovered:
+        status, subject = "阅读已恢复", "阅读恢复"
+    else:
+        status, subject = "阅读未完成", "阅读失败"
+    title = f"{DEFAULT_SUBJECT_PREFIX} {status}：{label}"
+    lines = [
+        f"状态：{status}",
+        f"进度：{count}/{target} 次",
+        f"原因：{reason or '未提供'}",
+        f"建议：{_alhaitham_hint(subject, reason)}",
+        f"——艾尔海森：{_alhaitham_line(subject, reason, state_error=bool(record.get('state_error')))}",
+        f"Q版表情包：{ALHAITHAM_MEME_LINK}",
+    ]
+    return scrub(title), scrub("\n".join(lines))
 
 
 def render_test(channel: str) -> tuple[str, str]:

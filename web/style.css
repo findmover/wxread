@@ -118,6 +118,7 @@ tbody tr:hover { background: var(--surface-2); }
 .key-values div:last-child { border-bottom: 0; padding-bottom: 0; }
 .key-values dt { color: var(--text-3); }
 .key-values dd { margin: 0; font-weight: 500; }
+.key-values dd.warning { color: var(--warn-text); }
 .sync-time { margin-top: var(--sp-4); font-size: var(--fs-xs); }
 .chart { position: relative; margin-top: var(--sp-6); }
 .chart-guides { position: absolute; inset: 0 0 auto; height: var(--chart-height); pointer-events: none; }

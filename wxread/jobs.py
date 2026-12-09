@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Callable, Iterable
 from uuid import uuid4
 
@@ -15,6 +16,32 @@ from .state import StateError, StateStore, utcnow_iso
 
 log = logging.getLogger("wxread.jobs")
 SAVE_EVERY = 10
+# 批次截止前至少留出的启动余量：pace*2 + 120 秒（ARCHITECTURE §5）
+LATE_MARGIN_SECONDS = 120.0
+
+
+def parse_batch_deadline(value: float | str | int | None) -> float | None:
+    """把批次绝对截止统一成 epoch 秒。
+
+    数字按 epoch 秒解释；字符串按 ISO8601 解析（``Z`` 或无时区都视为 UTC）。
+    空值返回 None；格式非法抛 ValueError，由调用方转成配置错误。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("batch_deadline 必须是数字或 ISO8601 字符串")
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"批次截止时间不是合法 ISO8601：{text}") from exc
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.timestamp()
 
 
 @dataclass
@@ -37,6 +64,7 @@ class JobRunner:
         sleep: Callable[[float], None] = time.sleep,
         pace: float = DEFAULT_PACE,
         deadline: float | None = None,
+        batch_deadline: float | str | None = None,
         on_event: Callable[[JobEvent], None] | None = None,
         batch_id: str = "",
         existing_only: bool = False,
@@ -47,6 +75,7 @@ class JobRunner:
         self.sleep = sleep
         self.pace = pace
         self.deadline = deadline
+        self.batch_deadline = parse_batch_deadline(batch_deadline)
         self.on_event = on_event
         self.batch_id = batch_id
         self.existing_only = existing_only
@@ -60,23 +89,74 @@ class JobRunner:
     def should_stop(self) -> bool:
         return self._cancelled
 
-    def _stop_account(self, account: Account) -> bool:
-        if self._cancelled or account.id in self._superseded:
-            return True
+    def _stop_reason(self, account: Account) -> str | None:
+        """返回账户应当停止的原因；None 表示继续。
+
+        只有收到信号（cancel()）或控制台明确 cancel_requested 才算 cancelled；
+        账户被删除/凭据被重建/状态被改成 needs_login 是 superseded，
+        被停用是 disabled——不能把并发控制操作误报成用户取消。
+        _save 成功写回后会把 baseline 刷新成“含并发修改”的结果，单靠 baseline
+        对比看不到重绑；因此 _superseded 标记（保存时发现凭据/run/启用状态变化）
+        也必须直接判停，但停用/needs_login 仍优先按 disabled/superseded 区分。
+        """
+        if self._cancelled:
+            return "cancelled"
+        was_superseded = account.id in self._superseded
         try:
             current = self.store.load_account(account.id)
         except StateError as exc:
             log.warning("检查账户控制状态失败：%s", scrub(str(exc)))
-            return False
+            return "superseded" if was_superseded else None
         if current is None:
-            return self._baselines.get(account.id) is not None
+            return "superseded" if self._baselines.get(account.id) is not None else None
+        if current.get("enabled") is False:
+            return "disabled"
+        if current.get("status") != STATUS_OK:
+            return "superseded"
+        progress = current.get("progress") or {}
+        own_run = (account.extra.get("progress") or {}).get("run_id")
+        replaced = bool(own_run and progress.get("run_id") and progress["run_id"] != own_run)
+        if bool(own_run and progress.get("run_id") == own_run and progress.get("cancel_requested")):
+            return "cancelled"
+        if replaced or was_superseded:
+            return "superseded"
         baseline = self._baselines.get(account.id) or {}
         changed = any(current.get(name) != baseline.get(name) for name in ("cookies", "headers", "read_payload", "credential_revision"))
-        progress = current.get("progress") or {}
-        own_run = account.extra["progress"]["run_id"]
-        replaced = bool(progress.get("run_id") and progress["run_id"] != own_run)
-        cancelled = progress.get("run_id") == own_run and progress.get("cancel_requested")
-        return changed or replaced or current.get("enabled") is False or current.get("status") != STATUS_OK or bool(cancelled)
+        if changed:
+            return "superseded"
+        return None
+
+    def _stop_account(self, account: Account) -> bool:
+        return self._stop_reason(account) is not None
+
+    def _late_margin(self) -> float:
+        return self.pace * 2 + LATE_MARGIN_SECONDS
+
+    def _late_start(self, account: Account) -> None:
+        """批次截止已到：这个账户不再发请求，只落一条 late_start 记录。"""
+        now = utcnow_iso()
+        remaining = None if self.batch_deadline is None else self.batch_deadline - self.clock()
+        record = {
+            "run_id": uuid4().hex,
+            "account_id": account.id,
+            "label": account.label,
+            "started_at": now,
+            "finished_at": now,
+            "read_count": 0,
+            "target_count": account.target_count,
+            "level": "L1",
+            "reason": "late_start",
+            "exit_code": 0,
+        }
+        if self.batch_id:
+            record["batch_id"] = self.batch_id
+        if remaining is not None:
+            record["remaining_seconds"] = round(remaining, 1)
+        self._emit("late_start", account.id, label=account.label, target=account.target_count, remaining_seconds=record.get("remaining_seconds"))
+        try:
+            self.store.append_run(record)
+        except StateError as exc:
+            log.warning("late_start 记录写入失败：%s", scrub(str(exc)))
 
     def _sleep(self, seconds: float) -> None:
         if self.sleep is not time.sleep:
@@ -144,10 +224,13 @@ class JobRunner:
         except BaseException as exc:
             interrupted = exc
             count = int(account.extra["progress"].get("read_count", 0))
-            outcome = Outcome("L2" if count else "L1", "cancelled", count, account.target_count, exit_code=2 if count else 3)
+            # 只有收到取消信号才算 cancelled；裸 KeyboardInterrupt（信号处理没装）按中断记录
+            reason = "cancelled" if self._cancelled else "interrupted"
+            outcome = Outcome("L2" if count else "L1", reason, count, account.target_count, exit_code=2 if count else 3)
         finally:
-            if outcome.read_count < account.target_count and self._stop_account(account):
-                outcome.reason = "cancelled"
+            stop = self._stop_reason(account)
+            if stop and outcome.read_count < account.target_count:
+                outcome.reason = stop
                 outcome.exit_code = 2 if outcome.read_count else 3
             finished_at = utcnow_iso()
             record = outcome.as_run(account.id, started_at, finished_at)
@@ -155,7 +238,7 @@ class JobRunner:
             if self.batch_id:
                 record["batch_id"] = self.batch_id
             account.extra["progress"].update({
-                "status": "cancelled" if outcome.reason == "cancelled" else "completed",
+                "status": {"cancelled": "cancelled", "superseded": "superseded", "disabled": "disabled"}.get(outcome.reason, "completed"),
                 "read_count": outcome.read_count, "updated_at": finished_at,
             })
             self._persist(account, record)
@@ -219,5 +302,10 @@ class JobRunner:
             if not account.enabled or account.status != STATUS_OK:
                 self._emit("skipped", account.id, status=account.status, enabled=account.enabled)
                 continue
+            if self.batch_deadline is not None:
+                remaining = self.batch_deadline - self.clock()
+                if remaining < self._late_margin():
+                    self._late_start(account)
+                    continue
             records.append(self.run_account(account))
         return records

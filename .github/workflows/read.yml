@@ -49,6 +49,9 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       count: ${{ steps.plan.outputs.count }}
       allowed: ${{ steps.plan.outputs.allowed }}
+      planned_ids: ${{ steps.plan.outputs.planned_ids }}
+      deadline_utc: ${{ steps.plan.outputs.deadline_utc }}
+      config_corrupt: ${{ steps.plan.outputs.config_corrupt }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -80,12 +83,14 @@ jobs:
       - name: 读取并回写
         env:
           WXREAD_ACCOUNT_IDS: ${{ matrix.account_ids }}
+          WXREAD_PLANNED_IDS: ${{ needs.plan.outputs.planned_ids }}
+          WXREAD_BATCH_DEADLINE_UTC: ${{ needs.plan.outputs.deadline_utc }}
           WXREAD_REPORT_MODE: defer
         run: python -m wxread.worker read
 
   report:
     needs: [plan, read]
-    if: ${{ always() && needs.plan.outputs.allowed == 'true' }}
+    if: ${{ always() && (needs.plan.outputs.allowed == 'true' || needs.plan.outputs.config_corrupt == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -98,4 +103,5 @@ jobs:
       - name: 发送本批飞书摘要
         env:
           WXREAD_ACCOUNT_IDS: ${{ inputs.account_ids }}
+          WXREAD_PLANNED_IDS: ${{ needs.plan.outputs.planned_ids }}
         run: python -m wxread.worker report
