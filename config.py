@@ -30,6 +30,10 @@ DAILY_TARGET_MINUTES = max(0, _env_int('DAILY_TARGET_MINUTES', 0))
 PIN_BOOK = (os.getenv('PIN_BOOK') or '0').strip().lower() in ('1', 'true', 'yes', 'on')
 # 需要推送时可选，可选pushplus、wxpusher、telegram
 PUSH_METHOD = "" or os.getenv('PUSH_METHOD')
+# Bark 推送（可选）
+BARK_DEVICE_KEY = os.getenv("BARK_DEVICE_KEY") or ""
+BARK_SERVER_URL = os.getenv("BARK_SERVER_URL") or "https://api.day.app"
+BARK_LEVEL = os.getenv("BARK_LEVEL") or "active"
 # pushplus推送时需填
 PUSHPLUS_TOKEN = "" or os.getenv("PUSHPLUS_TOKEN")
 # telegram推送时需填
