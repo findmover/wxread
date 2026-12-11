@@ -28,7 +28,8 @@ WEREAD_API_KEY = (os.getenv('WEREAD_API_KEY') or '').strip()
 DAILY_TARGET_MINUTES = max(0, _env_int('DAILY_TARGET_MINUTES', 0))
 # 固定只读抓包命令里的书：0=原来的随机书籍逻辑（默认），1=只读 curl 里的书
 PIN_BOOK = (os.getenv('PIN_BOOK') or '0').strip().lower() in ('1', 'true', 'yes', 'on')
-# 需要推送时可选，可选pushplus、wxpusher、telegram
+# 推送渠道：支持单个（如 telegram）或多个（逗号分隔，如 serverchan,telegram）
+# 单个渠道出错不会影响其它渠道，任一渠道成功即视为成功
 PUSH_METHOD = "" or os.getenv('PUSH_METHOD')
 # pushplus推送时需填
 PUSHPLUS_TOKEN = "" or os.getenv("PUSHPLUS_TOKEN")

@@ -13,9 +13,11 @@ ENV PATH="/usr/local/bin:${PATH}"
 COPY main.py push.py config.py log_utils.py scheduler.py readdata.py ./
 
 # 安装 Python 依赖
+# scheduler.py 依赖 apscheduler，需一并安装（否则容器启动即失败）。
 RUN python -m pip install --no-cache-dir \
     'requests>=2.32.3' \
-    'urllib3>=2.2.3'
+    'urllib3>=2.2.3' \
+    'apscheduler>=3.10,<4'
 
 # 创建 cron 任务（每天凌晨1点执行）
 RUN echo "0 1 * * * cd /app && /usr/local/bin/python3 main.py >> /app/logs/\$(date +\%Y-\%m-\%d).log 2>&1" > /etc/cron.d/wxread-cron
