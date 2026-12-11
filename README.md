@@ -56,11 +56,11 @@
 | `WEREAD_API_KEY`           | `wrk-` 开头的 API Key              | **可选**，官方 Skill Key；配置后启用今日时长判断 | secrets   |
 | `DAILY_TARGET_MINUTES`     | 分钟数，如 `30`                     | **可选**，今日目标时长，`0`=不启用 | variables |
 | `PIN_BOOK`                 | `0` / `1`                          | **可选**，`0`=随机书籍（默认），`1`=只读抓包里的书 | variables |
-| `PUSH_METHOD`              | `pushplus`/`wxpusher`/`telegram`/`serverchan`    | **可选**，推送方式，4选1，默认不推送                                       |    secrets     |
-| `PUSHPLUS_TOKEN`           | PushPlus 的 token                   | 当 `PUSH_METHOD=pushplus` 时必填，[获取地址](https://www.pushplus.plus/uc.html) | secrets   |
-| `WXPUSHER_SPT`             | WxPusher 的token                    | 当 `PUSH_METHOD=wxpusher` 时必填，[获取地址](https://wxpusher.zjiecode.com/docs/#/?id=获取spt) | secrets   |
-| `TELEGRAM_BOT_TOKEN`  <br>`TELEGRAM_CHAT_ID`   <br>`http_proxy`/`https_proxy`（可选）| 群组id以及机器人token                 | 当 `PUSH_METHOD=telegram` 时必填，[配置文档](https://www.nodeseek.com/post-22475-1) | secrets   |
-| `SERVERCHAN_SPT`          | serverchan 的 SendKey               | 当 `PUSH_METHOD=serverchan` 时必填，[获取地址](https://sct.ftqq.com/sendkey) | secrets   |
+| `PUSH_METHOD`              | `pushplus`/`wxpusher`/`telegram`/`serverchan`，多个用逗号分隔如 `serverchan,telegram` | **可选**，推送方式，支持单个或多个渠道；单个渠道出错不影响其它，任一成功即视为成功；默认不推送 | secrets   |
+| `PUSHPLUS_TOKEN`           | PushPlus 的 token                   | 当 `PUSH_METHOD` 含 `pushplus` 时必填，[获取地址](https://www.pushplus.plus/uc.html) | secrets   |
+| `WXPUSHER_SPT`             | WxPusher 的token                    | 当 `PUSH_METHOD` 含 `wxpusher` 时必填，[获取地址](https://wxpusher.zjiecode.com/docs/#/?id=获取spt) | secrets   |
+| `TELEGRAM_BOT_TOKEN`  <br>`TELEGRAM_CHAT_ID`  <br>`TELEGRAM_PROXY`（可选）| 群组id以及机器人token | 当 `PUSH_METHOD` 含 `telegram` 时必填；`TELEGRAM_PROXY` 只用于 Telegram、留空则直连，不影响其它渠道，[配置文档](https://www.nodeseek.com/post-22475-1) | secrets   |
+| `SERVERCHAN_SPT`          | serverchan 的 SendKey               | 当 `PUSH_METHOD` 含 `serverchan` 时必填，[获取地址](https://sct.ftqq.com/sendkey) | secrets   |
 
 **重要：除了按上表标注配置在 variables 的项，其它都配置在 secrets 里；需要推送时 `PUSH_METHOD` 是必填的。**
 
@@ -108,11 +108,15 @@ services:
       # 定时任务时间（Cron 表达式）
       CRON_SCHEDULE: "0 1 * * *"
       
-      # 可选配置：推送方式 (pushplus/wxpusher/telegram/serverchan)
+      # 可选配置：推送方式，支持单个或多个（逗号分隔）
+      # 单个：telegram / serverchan / pushplus / wxpusher
+      # 多个：serverchan,telegram （单个渠道出错不影响其它，任一成功即视为成功）
       PUSH_METHOD: ""
       # PushPlus 推送配置
       PUSHPLUS_TOKEN: ""
       # Telegram 推送配置
+      # 代理只用于 Telegram，留空则直连；不影响其它渠道和主阅读逻辑
+      TELEGRAM_PROXY: ""
       TELEGRAM_BOT_TOKEN: ""
       TELEGRAM_CHAT_ID: ""
       # WxPusher 推送配置
