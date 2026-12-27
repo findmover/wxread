@@ -1,6 +1,19 @@
 # config.py 自定义配置,包括阅读次数、推送token的填写
+import json
 import os
 import re
+
+
+def _env_int(name, default):
+    """读取整数环境变量，非法值回退默认值"""
+    value = os.getenv(name)
+    if value in (None, ''):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
 
 """
 可修改区域
@@ -9,6 +22,12 @@ import re
 
 # 阅读次数 默认40次/20分钟
 READ_NUM = int(os.getenv('READ_NUM') or 40)
+# 官方 Skill API Key（wrk- 开头），配置后按今日阅读时长判断是否继续阅读
+WEREAD_API_KEY = (os.getenv('WEREAD_API_KEY') or '').strip()
+# 今日目标阅读时长（分钟），0 表示不启用，仍按 READ_NUM 固定次数执行
+DAILY_TARGET_MINUTES = max(0, _env_int('DAILY_TARGET_MINUTES', 0))
+# 固定只读抓包命令里的书：0=原来的随机书籍逻辑（默认），1=只读 curl 里的书
+PIN_BOOK = (os.getenv('PIN_BOOK') or '0').strip().lower() in ('1', 'true', 'yes', 'on')
 # 需要推送时可选，可选pushplus、wxpusher、telegram
 PUSH_METHOD = "" or os.getenv('PUSH_METHOD')
 # pushplus推送时需填
@@ -115,4 +134,58 @@ def convert(curl_command):
     return headers, cookies
 
 
+# read 请求 body 中与“哪本书、哪一章”相关的字段
+CURL_BODY_FIELDS = ('b', 'c', 'ci', 'co', 'sm', 'pr', 'ps', 'pc')
+
+
+def extract_curl_body(curl_command):
+    """从 curl 命令中提取 read 接口的 JSON body
+
+    优先按 JSON 解析；解析失败时用正则兜底提取关键字段。
+    """
+    if not curl_command:
+        return {}
+
+    patterns = (
+        r"--data-raw\s+\$?'([^']*)'",
+        r'--data-raw\s+"([^"]*)"',
+        r"--data-binary\s+\$?'([^']*)'",
+        r'--data-binary\s+"([^"]*)"',
+        r"--data\s+\$?'([^']*)'",
+        r'--data\s+"([^"]*)"',
+        r"(?:^|\s)-d\s+\$?'([^']*)'",
+        r'(?:^|\s)-d\s+"([^"]*)"',
+    )
+    raw = ""
+    for pattern in patterns:
+        match = re.search(pattern, curl_command, re.S)
+        if match:
+            raw = match.group(1)
+            break
+    if not raw:
+        return {}
+
+    try:
+        body = json.loads(raw)
+    except json.JSONDecodeError:
+        body = {}
+        for key in CURL_BODY_FIELDS:
+            match = re.search(rf'"{key}"\s*:\s*"([^"]*)"', raw)
+            if match:
+                body[key] = match.group(1)
+                continue
+            match = re.search(rf'"{key}"\s*:\s*(-?\d+)', raw)
+            if match:
+                body[key] = int(match.group(1))
+    return body if isinstance(body, dict) else {}
+
+
 headers, cookies = convert(curl_str) if curl_str else (headers, cookies)
+curl_body = extract_curl_body(curl_str)
+
+# 抓包 body 里的书籍信息，PIN_BOOK=1 时使用
+PIN_DATA = {
+    key: curl_body[key]
+    for key in CURL_BODY_FIELDS
+    if curl_body.get(key) not in (None, '')
+}
