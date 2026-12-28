@@ -39,6 +39,12 @@ TELEGRAM_CHAT_ID = "" or os.getenv("TELEGRAM_CHAT_ID")
 WXPUSHER_SPT = "" or os.getenv("WXPUSHER_SPT")
 # SeverChan推送时需填
 SERVERCHAN_SPT = "" or os.getenv("SERVERCHAN_SPT")
+# SMTP 邮件推送时需填
+SMTP_SERVER = os.getenv("SMTP_SERVER") or ""
+SMTP_SSL = (os.getenv("SMTP_SSL") or "true").strip().lower() in ("1", "true", "yes", "on")
+SMTP_EMAIL = os.getenv("SMTP_EMAIL") or ""
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD") or ""
+SMTP_NAME = (os.getenv("SMTP_NAME") or "WeRead").strip() or "WeRead"
 
 
 # read接口的bash命令，本地部署时可对应替换headers、cookies

@@ -2,13 +2,21 @@ import json
 import logging
 import os
 import random
+import smtplib
 import time
+from email.header import Header
+from email.mime.text import MIMEText
 
 import requests
 
 from config import (
     PUSHPLUS_TOKEN,
     SERVERCHAN_SPT,
+    SMTP_EMAIL,
+    SMTP_NAME,
+    SMTP_PASSWORD,
+    SMTP_SERVER,
+    SMTP_SSL,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
     WXPUSHER_SPT,
@@ -110,6 +118,30 @@ class PushNotification:
                     time.sleep(sleep_time)
         return False
 
+    def push_smtp(self, content, is_success):
+        if not (SMTP_SERVER and SMTP_EMAIL and SMTP_PASSWORD):
+            logger.warning("SMTP 未配置，跳过邮件推送。")
+            return False
+        title = f"微信阅读-{'成功' if is_success else '失败'}"
+        msg = MIMEText(content, "plain", "utf-8")
+        msg["Subject"] = Header(title, "utf-8")
+        msg["From"] = f"{SMTP_NAME} <{SMTP_EMAIL}>"
+        msg["To"] = SMTP_EMAIL
+        try:
+            if SMTP_SSL:
+                server = smtplib.SMTP_SSL(SMTP_SERVER, 465, timeout=20)
+            else:
+                server = smtplib.SMTP(SMTP_SERVER, 587, timeout=20)
+                server.starttls()
+            server.login(SMTP_EMAIL, SMTP_PASSWORD)
+            server.sendmail(SMTP_EMAIL, [SMTP_EMAIL], msg.as_string())
+            server.quit()
+            logger.info("SMTP 推送成功")
+            return True
+        except Exception as exc:
+            logger.error("SMTP 推送失败: %s", exc)
+            return False
+
 
 def push(content, method, is_success = True):
     notifier = PushNotification()
@@ -128,6 +160,8 @@ def push(content, method, is_success = True):
         return notifier.push_wxpusher(content, WXPUSHER_SPT)
     if method == "serverchan":
         return notifier.push_serverChan(content, SERVERCHAN_SPT, is_success)
+    if method == "smtp":
+        return notifier.push_smtp(content, is_success)
 
-    logger.warning("无效的通知渠道 '%s'，已跳过推送。支持：pushplus、telegram、wxpusher、serverchan", method)
+    logger.warning("无效的通知渠道 '%s'，已跳过推送。支持：pushplus、telegram、wxpusher、serverchan、smtp", method)
     return False
